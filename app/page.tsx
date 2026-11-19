@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useMemo, useCallback, useEffect, useRef } from "react";
+import Image from "next/image";
 
 // ============================================================================
 // 1. STRUKTUR DATA & INTERFACES
@@ -28,6 +29,15 @@ export interface Player {
  * Pasangan Ganda (2 Pemain)
  */
 export interface DoublesTeam {
+  player1Id: string;
+  player2Id: string;
+}
+
+/**
+ * Pasangan Tetap (2 Pemain yang Selalu Satu Tim)
+ */
+export interface FixedPair {
+  id: string;
   player1Id: string;
   player2Id: string;
 }
@@ -272,6 +282,7 @@ interface SessionData {
   completedCourts?: Record<string, boolean>;
   completedCourtsData?: Record<string, { teamA: [string, string]; teamB: [string, string] }>;
   bookings?: Booking[];
+  fixedPairs?: FixedPair[];
 }
 
 function loadSession(): Partial<SessionData> | null {
@@ -329,13 +340,18 @@ function calculateMatchCourtPenalty(
   teamB: [Player, Player],
   currentMatchIndex: number,
   partnerHistory: Map<string, Map<string, number[]>>,
-  opponentHistory: Map<string, Map<string, number[]>>
+  opponentHistory: Map<string, Map<string, number[]>>,
+  fixedPairMap?: Map<string, string>
 ): number {
   let penalty = 0;
 
   // Aturan 1: Tidak ada pasangan yang sama
   // Pasangan yang sama di match berurutan dicegah ketat (penalti 7000)
+  // Catatan: Pasangan tetap dibebaskan dari penalti rotasi partner
   const checkPartner = (p1: Player, p2: Player) => {
+    if (fixedPairMap && fixedPairMap.get(p1.id) === p2.id) {
+      return;
+    }
     const list = partnerHistory.get(p1.id)?.get(p2.id) || [];
     const count = list.length;
     if (count > 0) {
@@ -419,9 +435,10 @@ function calculateMatchCourtPenalty(
   }
 
   // Aturan 4: Penalti selisih level antar rekan satu tim (partner)
-  // Lewati tim yang berisi Admin / level null
+  // Lewati tim yang berisi Admin / level null / pasangan tetap
   const teams: [Player, Player][] = [teamA, teamB];
   for (const team of teams) {
+    if (fixedPairMap && fixedPairMap.get(team[0].id) === team[1].id) continue;
     const l1 = team[0].level;
     const l2 = team[1].level;
     if (l1 != null && l2 != null) {
@@ -530,6 +547,105 @@ function optimizeTwoCourtPairings(
   return bestResult;
 }
 
+function partitionIntoPairs(players: Player[]): [Player, Player][][] {
+  if (players.length === 0) return [[]];
+  if (players.length === 2) return [[[players[0], players[1]]]];
+  const first = players[0];
+  const result: [Player, Player][][] = [];
+  for (let i = 1; i < players.length; i++) {
+    const pair: [Player, Player] = [first, players[i]];
+    const rest = players.filter((_, idx) => idx !== 0 && idx !== i);
+    const sub = partitionIntoPairs(rest);
+    for (const s of sub) {
+      result.push([pair, ...s]);
+    }
+  }
+  return result;
+}
+
+function optimizeTwoCourtPairingsWithFixedPairs(
+  eightPlayers: Player[],
+  currentMatchIndex: number,
+  partnerHistory: Map<string, Map<string, number[]>>,
+  opponentHistory: Map<string, Map<string, number[]>>,
+  fixedPairs: FixedPair[]
+): {
+  court1: { teamA: [Player, Player]; teamB: [Player, Player] };
+  court2: { teamA: [Player, Player]; teamB: [Player, Player] };
+} {
+  const fixedPairMap = new Map<string, string>();
+  for (const fp of fixedPairs) {
+    fixedPairMap.set(fp.player1Id, fp.player2Id);
+    fixedPairMap.set(fp.player2Id, fp.player1Id);
+  }
+
+  const eightIds = new Set(eightPlayers.map((p) => p.id));
+  const activePairsInMatch: [Player, Player][] = [];
+  const handledIds = new Set<string>();
+
+  for (const fp of fixedPairs) {
+    if (eightIds.has(fp.player1Id) && eightIds.has(fp.player2Id)) {
+      const p1 = eightPlayers.find((p) => p.id === fp.player1Id)!;
+      const p2 = eightPlayers.find((p) => p.id === fp.player2Id)!;
+      activePairsInMatch.push([p1, p2]);
+      handledIds.add(p1.id);
+      handledIds.add(p2.id);
+    }
+  }
+
+  if (activePairsInMatch.length === 0) {
+    return optimizeTwoCourtPairings(
+      eightPlayers,
+      currentMatchIndex,
+      partnerHistory,
+      opponentHistory
+    );
+  }
+
+  const singlesInMatch = eightPlayers.filter((p) => !handledIds.has(p.id));
+  const singlePartitions = partitionIntoPairs(singlesInMatch);
+
+  let bestScore = Infinity;
+  let bestResult = {
+    court1: { teamA: [eightPlayers[0], eightPlayers[1]] as [Player, Player], teamB: [eightPlayers[2], eightPlayers[3]] as [Player, Player] },
+    court2: { teamA: [eightPlayers[4], eightPlayers[5]] as [Player, Player], teamB: [eightPlayers[6], eightPlayers[7]] as [Player, Player] },
+  };
+
+  for (const sTeams of singlePartitions) {
+    const allFourTeams: [Player, Player][] = [...activePairsInMatch, ...sTeams];
+    if (allFourTeams.length !== 4) continue;
+    const [T0, T1, T2, T3] = allFourTeams;
+    const courtPairings = [
+      { c1: [T0, T1], c2: [T2, T3] },
+      { c1: [T0, T2], c2: [T1, T3] },
+      { c1: [T0, T3], c2: [T1, T2] },
+    ];
+
+    for (const cp of courtPairings) {
+      const orderings = [
+        { c1TeamA: cp.c1[0], c1TeamB: cp.c1[1], c2TeamA: cp.c2[0], c2TeamB: cp.c2[1] },
+        { c1TeamA: cp.c2[0], c1TeamB: cp.c2[1], c2TeamA: cp.c1[0], c2TeamB: cp.c1[1] },
+      ];
+
+      for (const ord of orderings) {
+        const pen1 = calculateMatchCourtPenalty(ord.c1TeamA, ord.c1TeamB, currentMatchIndex, partnerHistory, opponentHistory, fixedPairMap);
+        const pen2 = calculateMatchCourtPenalty(ord.c2TeamA, ord.c2TeamB, currentMatchIndex, partnerHistory, opponentHistory, fixedPairMap);
+        const total = pen1 + pen2;
+
+        if (total < bestScore) {
+          bestScore = total;
+          bestResult = {
+            court1: { teamA: ord.c1TeamA, teamB: ord.c1TeamB },
+            court2: { teamA: ord.c2TeamA, teamB: ord.c2TeamB },
+          };
+        }
+      }
+    }
+  }
+
+  return bestResult;
+}
+
 /**
  * Optimasi Pengelompokan & Pasangan untuk 3, 4, atau 5 Lapangan (Multi-Court)
  * 
@@ -623,6 +739,76 @@ function optimizeMultiCourtPairings(
   }));
 }
 
+interface UnitForSelection {
+  id: string;
+  type: "pair" | "single";
+  players: Player[];
+  size: 2 | 1;
+  wait: number;
+  played: number;
+  arrivalOrder: number;
+  priorityScore: number;
+}
+
+function selectUnitsForMatch(
+  units: UnitForSelection[],
+  slotsNeeded: number,
+  matchIdx: number,
+  targetPairsPerMatch: number
+): UnitForSelection[] {
+  const validSubsets: UnitForSelection[][] = [];
+
+  function search(idx: number, current: UnitForSelection[], currentSize: number) {
+    if (currentSize === slotsNeeded) {
+      validSubsets.push([...current]);
+      return;
+    }
+    if (currentSize > slotsNeeded || idx >= units.length) return;
+    current.push(units[idx]);
+    search(idx + 1, current, currentSize + units[idx].size);
+    current.pop();
+    search(idx + 1, current, currentSize);
+  }
+  search(0, [], 0);
+
+  if (validSubsets.length === 0) return [];
+
+  const totalWaitGe2 = units.filter((u) => u.wait >= 2).length;
+  let bestSubset = validSubsets[0];
+  let bestScore = -Infinity;
+
+  for (const subset of validSubsets) {
+    let score = 0;
+    const waitGe2InSubset = subset.filter((u) => u.wait >= 2).length;
+    score -= (totalWaitGe2 - waitGe2InSubset) * 100_000_000;
+
+    if (matchIdx > 1) {
+      const wait0PlayerCount = subset
+        .filter((u) => u.wait === 0)
+        .reduce((sum, u) => sum + u.size, 0);
+      score -= wait0PlayerCount * 10_000_000;
+    }
+
+    for (const u of subset) {
+      score -= Math.pow(u.played, 2) * 5000 * u.size;
+    }
+
+    const pairsInSubset = subset.filter((u) => u.type === "pair").length;
+    score -= Math.abs(pairsInSubset - targetPairsPerMatch) * 500;
+
+    for (const u of subset) {
+      score += u.priorityScore * u.size;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestSubset = subset;
+    }
+  }
+
+  return bestSubset;
+}
+
 /**
  * ENGINE SIMULASI UTAMA
  * 
@@ -640,7 +826,8 @@ export function generateMatchProjections(
   overrides: Record<number, MatchOverride>,
   courtCount: number = 2,
   completedMatches: Record<number, CompletedMatchInfo> = {},
-  fixedCourts: Record<string, { teamA: [string, string]; teamB: [string, string] }> = {}
+  fixedCourts: Record<string, { teamA: [string, string]; teamB: [string, string] }> = {},
+  fixedPairs: FixedPair[] = []
 ): MatchProjection[] {
   const activePlayers = allPlayers
     .filter((p) => p.isPresent)
@@ -996,117 +1183,305 @@ export function generateMatchProjections(
 
       const slotsNeeded = courtsToRun * 4;
 
-      const scoredPlayers = autoEligiblePlayers.map((p) => {
-        const wait = currentWaitCount.get(p.id) || 0;
-        const played = currentMatchesPlayed.get(p.id) || 0;
+      let selectedPlayers: Player[] = [];
+      const hasFixedPairs = fixedPairs && fixedPairs.length > 0;
+      const activePairsInMatch: FixedPair[] = [];
+      const activePairedPlayerIds = new Set<string>();
 
-        let priorityScore = 0;
-        if (wait >= 2) {
-          priorityScore += 1_000_000 + (wait - 2) * 50_000;
-        } else if (wait === 1) {
-          priorityScore += 10_000;
+      if (hasFixedPairs) {
+        for (const fp of fixedPairs) {
+          const p1 = playerMap.get(fp.player1Id);
+          const p2 = playerMap.get(fp.player2Id);
+          if (
+            p1 && p2 &&
+            p1.isPresent && p2.isPresent &&
+            !p1.isAdmin && !p2.isAdmin &&
+            !playingIds.has(p1.id) && !playingIds.has(p2.id)
+          ) {
+            activePairsInMatch.push(fp);
+            activePairedPlayerIds.add(fp.player1Id);
+            activePairedPlayerIds.add(fp.player2Id);
+          }
         }
+      }
 
-        priorityScore -= played * 150;
-        priorityScore -= p.arrivalOrder * 0.05;
+      if (hasFixedPairs && activePairsInMatch.length > 0) {
+        const units: UnitForSelection[] = [];
+        for (const fp of activePairsInMatch) {
+          const p1 = playerMap.get(fp.player1Id)!;
+          const p2 = playerMap.get(fp.player2Id)!;
+          const w1 = currentWaitCount.get(p1.id) || 0;
+          const w2 = currentWaitCount.get(p2.id) || 0;
+          const pl1 = currentMatchesPlayed.get(p1.id) || 0;
+          const pl2 = currentMatchesPlayed.get(p2.id) || 0;
 
-        return { player: p, score: priorityScore };
-      });
+          const wait = Math.max(w1, w2);
+          const played = Math.max(pl1, pl2);
+          const arrival = Math.min(p1.arrivalOrder, p2.arrivalOrder);
 
-      scoredPlayers.sort((a, b) => b.score - a.score);
+          let priorityScore = 0;
+          if (wait >= 2) priorityScore += 1_000_000 + (wait - 2) * 50_000;
+          else if (wait === 1) priorityScore += 10_000;
+          priorityScore -= played * 150;
+          priorityScore -= arrival * 0.05;
 
-      const selectedPlayers = scoredPlayers
-        .slice(0, slotsNeeded)
-        .map((sp) => sp.player);
-
-      selectedPlayers.forEach((p) => playingIds.add(p.id));
-
-      if (courtsToRun === 1) {
-        const opt = optimizeCourtPairing(
-          selectedPlayers as [Player, Player, Player, Player],
-          m,
-          partnerHistory,
-          opponentHistory
-        );
-
-        const teamALvl = (opt.teamA[0].level ?? 0) + (opt.teamA[1].level ?? 0);
-        const teamBLvl = (opt.teamB[0].level ?? 0) + (opt.teamB[1].level ?? 0);
-
-        courtMatches.push({
-          courtNumber: 1,
-          teamA: { player1Id: opt.teamA[0].id, player2Id: opt.teamA[1].id },
-          teamB: { player1Id: opt.teamB[0].id, player2Id: opt.teamB[1].id },
-          teamALevel: teamALvl,
-          teamBLevel: teamBLvl,
-          levelDiff: Math.abs(teamALvl - teamBLvl),
-          isOverridden: false,
-        });
-        for (let c = 2; c <= courtCount; c++) {
-          courtMatches.push(null);
-        }
-      } else if (courtsToRun === 2) {
-        const opt = optimizeTwoCourtPairings(
-          selectedPlayers,
-          m,
-          partnerHistory,
-          opponentHistory
-        );
-
-        const c1ALvl = (opt.court1.teamA[0].level ?? 0) + (opt.court1.teamA[1].level ?? 0);
-        const c1BLvl = (opt.court1.teamB[0].level ?? 0) + (opt.court1.teamB[1].level ?? 0);
-
-        const c2ALvl = (opt.court2.teamA[0].level ?? 0) + (opt.court2.teamA[1].level ?? 0);
-        const c2BLvl = (opt.court2.teamB[0].level ?? 0) + (opt.court2.teamB[1].level ?? 0);
-
-        courtMatches.push({
-          courtNumber: 1,
-          teamA: { player1Id: opt.court1.teamA[0].id, player2Id: opt.court1.teamA[1].id },
-          teamB: { player1Id: opt.court1.teamB[0].id, player2Id: opt.court1.teamB[1].id },
-          teamALevel: c1ALvl,
-          teamBLevel: c1BLvl,
-          levelDiff: Math.abs(c1ALvl - c1BLvl),
-          isOverridden: false,
-        });
-
-        courtMatches.push({
-          courtNumber: 2,
-          teamA: { player1Id: opt.court2.teamA[0].id, player2Id: opt.court2.teamA[1].id },
-          teamB: { player1Id: opt.court2.teamB[0].id, player2Id: opt.court2.teamB[1].id },
-          teamALevel: c2ALvl,
-          teamBLevel: c2BLvl,
-          levelDiff: Math.abs(c2ALvl - c2BLvl),
-          isOverridden: false,
-        });
-        for (let c = 3; c <= courtCount; c++) {
-          courtMatches.push(null);
-        }
-      } else {
-        // courtsToRun >= 3 (3, 4, atau 5 lapangan)
-        const multiOpts = optimizeMultiCourtPairings(
-          selectedPlayers,
-          courtsToRun,
-          m,
-          partnerHistory,
-          opponentHistory
-        );
-
-        for (let i = 0; i < courtsToRun; i++) {
-          const opt = multiOpts[i];
-          const tALvl = (opt.teamA[0].level ?? 0) + (opt.teamA[1].level ?? 0);
-          const tBLvl = (opt.teamB[0].level ?? 0) + (opt.teamB[1].level ?? 0);
-
-          courtMatches.push({
-            courtNumber: i + 1,
-            teamA: { player1Id: opt.teamA[0].id, player2Id: opt.teamA[1].id },
-            teamB: { player1Id: opt.teamB[0].id, player2Id: opt.teamB[1].id },
-            teamALevel: tALvl,
-            teamBLevel: tBLvl,
-            levelDiff: Math.abs(tALvl - tBLvl),
-            isOverridden: false,
+          units.push({
+            id: fp.id,
+            type: "pair",
+            players: [p1, p2],
+            size: 2,
+            wait,
+            played,
+            arrivalOrder: arrival,
+            priorityScore,
           });
         }
-        for (let c = courtsToRun + 1; c <= courtCount; c++) {
-          courtMatches.push(null);
+
+        for (const p of autoEligiblePlayers) {
+          if (activePairedPlayerIds.has(p.id)) continue;
+          const wait = currentWaitCount.get(p.id) || 0;
+          const played = currentMatchesPlayed.get(p.id) || 0;
+          const arrival = p.arrivalOrder;
+
+          let priorityScore = 0;
+          if (wait >= 2) priorityScore += 1_000_000 + (wait - 2) * 50_000;
+          else if (wait === 1) priorityScore += 10_000;
+          priorityScore -= played * 150;
+          priorityScore -= arrival * 0.05;
+
+          units.push({
+            id: p.id,
+            type: "single",
+            players: [p],
+            size: 1,
+            wait,
+            played,
+            arrivalOrder: arrival,
+            priorityScore,
+          });
+        }
+
+        units.sort((a, b) => b.priorityScore - a.priorityScore);
+        const targetPairs = Math.round(activePairsInMatch.length / 2);
+        const selectedUnits = selectUnitsForMatch(units, slotsNeeded, m, targetPairs);
+        selectedPlayers = selectedUnits.flatMap((u) => u.players);
+        selectedPlayers.forEach((p) => playingIds.add(p.id));
+
+        if (courtsToRun === 1) {
+          const pairInCourt = activePairsInMatch.find(
+            (fp) => selectedPlayers.some((p) => p.id === fp.player1Id) && selectedPlayers.some((p) => p.id === fp.player2Id)
+          );
+          if (pairInCourt) {
+            const p1 = selectedPlayers.find((p) => p.id === pairInCourt.player1Id)!;
+            const p2 = selectedPlayers.find((p) => p.id === pairInCourt.player2Id)!;
+            const others = selectedPlayers.filter((p) => p.id !== p1.id && p.id !== p2.id);
+            const teamALvl = (p1.level ?? 0) + (p2.level ?? 0);
+            const teamBLvl = (others[0].level ?? 0) + (others[1].level ?? 0);
+            courtMatches.push({
+              courtNumber: 1,
+              teamA: { player1Id: p1.id, player2Id: p2.id },
+              teamB: { player1Id: others[0].id, player2Id: others[1].id },
+              teamALevel: teamALvl,
+              teamBLevel: teamBLvl,
+              levelDiff: Math.abs(teamALvl - teamBLvl),
+              isOverridden: false,
+            });
+          } else {
+            const opt = optimizeCourtPairing(
+              selectedPlayers as [Player, Player, Player, Player],
+              m,
+              partnerHistory,
+              opponentHistory
+            );
+            const teamALvl = (opt.teamA[0].level ?? 0) + (opt.teamA[1].level ?? 0);
+            const teamBLvl = (opt.teamB[0].level ?? 0) + (opt.teamB[1].level ?? 0);
+            courtMatches.push({
+              courtNumber: 1,
+              teamA: { player1Id: opt.teamA[0].id, player2Id: opt.teamA[1].id },
+              teamB: { player1Id: opt.teamB[0].id, player2Id: opt.teamB[1].id },
+              teamALevel: teamALvl,
+              teamBLevel: teamBLvl,
+              levelDiff: Math.abs(teamALvl - teamBLvl),
+              isOverridden: false,
+            });
+          }
+          for (let c = 2; c <= courtCount; c++) {
+            courtMatches.push(null);
+          }
+        } else if (courtsToRun === 2) {
+          const opt = optimizeTwoCourtPairingsWithFixedPairs(
+            selectedPlayers,
+            m,
+            partnerHistory,
+            opponentHistory,
+            activePairsInMatch
+          );
+          const c1ALvl = (opt.court1.teamA[0].level ?? 0) + (opt.court1.teamA[1].level ?? 0);
+          const c1BLvl = (opt.court1.teamB[0].level ?? 0) + (opt.court1.teamB[1].level ?? 0);
+          const c2ALvl = (opt.court2.teamA[0].level ?? 0) + (opt.court2.teamA[1].level ?? 0);
+          const c2BLvl = (opt.court2.teamB[0].level ?? 0) + (opt.court2.teamB[1].level ?? 0);
+
+          courtMatches.push({
+            courtNumber: 1,
+            teamA: { player1Id: opt.court1.teamA[0].id, player2Id: opt.court1.teamA[1].id },
+            teamB: { player1Id: opt.court1.teamB[0].id, player2Id: opt.court1.teamB[1].id },
+            teamALevel: c1ALvl,
+            teamBLevel: c1BLvl,
+            levelDiff: Math.abs(c1ALvl - c1BLvl),
+            isOverridden: false,
+          });
+
+          courtMatches.push({
+            courtNumber: 2,
+            teamA: { player1Id: opt.court2.teamA[0].id, player2Id: opt.court2.teamA[1].id },
+            teamB: { player1Id: opt.court2.teamB[0].id, player2Id: opt.court2.teamB[1].id },
+            teamALevel: c2ALvl,
+            teamBLevel: c2BLvl,
+            levelDiff: Math.abs(c2ALvl - c2BLvl),
+            isOverridden: false,
+          });
+          for (let c = 3; c <= courtCount; c++) {
+            courtMatches.push(null);
+          }
+        } else {
+          const multiOpts = optimizeMultiCourtPairings(
+            selectedPlayers,
+            courtsToRun,
+            m,
+            partnerHistory,
+            opponentHistory
+          );
+          for (let i = 0; i < courtsToRun; i++) {
+            const opt = multiOpts[i];
+            const tALvl = (opt.teamA[0].level ?? 0) + (opt.teamA[1].level ?? 0);
+            const tBLvl = (opt.teamB[0].level ?? 0) + (opt.teamB[1].level ?? 0);
+            courtMatches.push({
+              courtNumber: i + 1,
+              teamA: { player1Id: opt.teamA[0].id, player2Id: opt.teamA[1].id },
+              teamB: { player1Id: opt.teamB[0].id, player2Id: opt.teamB[1].id },
+              teamALevel: tALvl,
+              teamBLevel: tBLvl,
+              levelDiff: Math.abs(tALvl - tBLvl),
+              isOverridden: false,
+            });
+          }
+          for (let c = courtsToRun + 1; c <= courtCount; c++) {
+            courtMatches.push(null);
+          }
+        }
+      } else {
+        const scoredPlayers = autoEligiblePlayers.map((p) => {
+          const wait = currentWaitCount.get(p.id) || 0;
+          const played = currentMatchesPlayed.get(p.id) || 0;
+
+          let priorityScore = 0;
+          if (wait >= 2) {
+            priorityScore += 1_000_000 + (wait - 2) * 50_000;
+          } else if (wait === 1) {
+            priorityScore += 10_000;
+          }
+
+          priorityScore -= played * 150;
+          priorityScore -= p.arrivalOrder * 0.05;
+
+          return { player: p, score: priorityScore };
+        });
+
+        scoredPlayers.sort((a, b) => b.score - a.score);
+
+        const selectedPlayers = scoredPlayers
+          .slice(0, slotsNeeded)
+          .map((sp) => sp.player);
+
+        selectedPlayers.forEach((p) => playingIds.add(p.id));
+
+        if (courtsToRun === 1) {
+          const opt = optimizeCourtPairing(
+            selectedPlayers as [Player, Player, Player, Player],
+            m,
+            partnerHistory,
+            opponentHistory
+          );
+
+          const teamALvl = (opt.teamA[0].level ?? 0) + (opt.teamA[1].level ?? 0);
+          const teamBLvl = (opt.teamB[0].level ?? 0) + (opt.teamB[1].level ?? 0);
+
+          courtMatches.push({
+            courtNumber: 1,
+            teamA: { player1Id: opt.teamA[0].id, player2Id: opt.teamA[1].id },
+            teamB: { player1Id: opt.teamB[0].id, player2Id: opt.teamB[1].id },
+            teamALevel: teamALvl,
+            teamBLevel: teamBLvl,
+            levelDiff: Math.abs(teamALvl - teamBLvl),
+            isOverridden: false,
+          });
+          for (let c = 2; c <= courtCount; c++) {
+            courtMatches.push(null);
+          }
+        } else if (courtsToRun === 2) {
+          const opt = optimizeTwoCourtPairings(
+            selectedPlayers,
+            m,
+            partnerHistory,
+            opponentHistory
+          );
+
+          const c1ALvl = (opt.court1.teamA[0].level ?? 0) + (opt.court1.teamA[1].level ?? 0);
+          const c1BLvl = (opt.court1.teamB[0].level ?? 0) + (opt.court1.teamB[1].level ?? 0);
+
+          const c2ALvl = (opt.court2.teamA[0].level ?? 0) + (opt.court2.teamA[1].level ?? 0);
+          const c2BLvl = (opt.court2.teamB[0].level ?? 0) + (opt.court2.teamB[1].level ?? 0);
+
+          courtMatches.push({
+            courtNumber: 1,
+            teamA: { player1Id: opt.court1.teamA[0].id, player2Id: opt.court1.teamA[1].id },
+            teamB: { player1Id: opt.court1.teamB[0].id, player2Id: opt.court1.teamB[1].id },
+            teamALevel: c1ALvl,
+            teamBLevel: c1BLvl,
+            levelDiff: Math.abs(c1ALvl - c1BLvl),
+            isOverridden: false,
+          });
+
+          courtMatches.push({
+            courtNumber: 2,
+            teamA: { player1Id: opt.court2.teamA[0].id, player2Id: opt.court2.teamA[1].id },
+            teamB: { player1Id: opt.court2.teamB[0].id, player2Id: opt.court2.teamB[1].id },
+            teamALevel: c2ALvl,
+            teamBLevel: c2BLvl,
+            levelDiff: Math.abs(c2ALvl - c2BLvl),
+            isOverridden: false,
+          });
+          for (let c = 3; c <= courtCount; c++) {
+            courtMatches.push(null);
+          }
+        } else {
+          // courtsToRun >= 3 (3, 4, atau 5 lapangan)
+          const multiOpts = optimizeMultiCourtPairings(
+            selectedPlayers,
+            courtsToRun,
+            m,
+            partnerHistory,
+            opponentHistory
+          );
+
+          for (let i = 0; i < courtsToRun; i++) {
+            const opt = multiOpts[i];
+            const tALvl = (opt.teamA[0].level ?? 0) + (opt.teamA[1].level ?? 0);
+            const tBLvl = (opt.teamB[0].level ?? 0) + (opt.teamB[1].level ?? 0);
+
+            courtMatches.push({
+              courtNumber: i + 1,
+              teamA: { player1Id: opt.teamA[0].id, player2Id: opt.teamA[1].id },
+              teamB: { player1Id: opt.teamB[0].id, player2Id: opt.teamB[1].id },
+              teamALevel: tALvl,
+              teamBLevel: tBLvl,
+              levelDiff: Math.abs(tALvl - tBLvl),
+              isOverridden: false,
+            });
+          }
+          for (let c = courtsToRun + 1; c <= courtCount; c++) {
+            courtMatches.push(null);
+          }
         }
       }
     }
@@ -1191,11 +1566,21 @@ export interface ProjectionWarning {
   message: string;
 }
 
-export function analyzeProjections(projections: MatchProjection[], players: Player[]): ProjectionWarning[] {
+export function analyzeProjections(
+  projections: MatchProjection[],
+  players: Player[],
+  fixedPairs: FixedPair[] = []
+): ProjectionWarning[] {
   const warnings: ProjectionWarning[] = [];
   const playerMap = new Map<string, Player>(players.map((p) => [p.id, p]));
   const getName = (id: string) => playerMap.get(id)?.name ?? id;
   const isAdmin = (id: string) => Boolean(playerMap.get(id)?.isAdmin);
+
+  const fixedPairMap = new Map<string, string>();
+  for (const fp of fixedPairs) {
+    fixedPairMap.set(fp.player1Id, fp.player2Id);
+    fixedPairMap.set(fp.player2Id, fp.player1Id);
+  }
 
   for (const proj of projections) {
     const m = proj.matchIndex;
@@ -1272,6 +1657,8 @@ export function analyzeProjections(projections: MatchProjection[], players: Play
         ];
         for (const [a, b] of partners) {
           if (isAdmin(a) || isAdmin(b)) continue;
+          // Pemain yang memang dipasangkan tetap tidak perlu mendapat lencana kuning REPEAT_PARTNER
+          if (fixedPairMap.get(a) === b) continue;
           let foundRepeat = false;
           for (let pm = m - 1; pm >= Math.max(1, m - 2); pm--) {
             const prevP = projections.find((p) => p.matchIndex === pm);
@@ -1343,9 +1730,10 @@ export function findBestBookingSlots(
     courtCount: number;
     completedMatches: Record<number, CompletedMatchInfo>;
     fixedCourts: Record<string, { teamA: [string, string]; teamB: [string, string] }>;
+    fixedPairs?: FixedPair[];
   }
 ): BookingSlotResult[] {
-  const { players, projectedMatchCount, overrides, courtCount, completedMatches, fixedCourts } = context;
+  const { players, projectedMatchCount, overrides, courtCount, completedMatches, fixedCourts, fixedPairs = [] } = context;
   const [p0, p1, p2, p3] = booking.playerIds;
   const candidatePairings: [[string, string], [string, string]][] = [
     [[p0, p1], [p2, p3]],
@@ -1408,10 +1796,11 @@ export function findBestBookingSlots(
           overrides,
           courtCount,
           completedMatches,
-          tempFixed
+          tempFixed,
+          fixedPairs
         );
 
-        const tempWarnings = analyzeProjections(tempProjections, players);
+        const tempWarnings = analyzeProjections(tempProjections, players, fixedPairs);
         const redCount = tempWarnings.filter((w) => w.severity === "red").length;
         const yellowCount = tempWarnings.filter((w) => w.severity === "yellow").length;
         const score = 1000 * redCount + 10 * yellowCount;
@@ -3256,17 +3645,6 @@ const FinanceModal: React.FC<FinanceModalProps> = ({
   totalPaidCount,
   regularPresent,
 }) => {
-  if (!isOpen) return null;
-
-  const totalPengeluaranLapangan = courtPrice * courtCount;
-  const totalPengeluaranShuttlecock = shuttlecockPrice * totalSessionShuttlecocks;
-  const totalPengeluaran = totalPengeluaranLapangan + totalPengeluaranShuttlecock;
-  const keuntunganBersih = totalPemasukanTerbayar - totalPengeluaran;
-  const proyeksiKeuntunganBersih = totalKas - totalPengeluaran;
-
-  const isSurplus = keuntunganBersih >= 0;
-  const isProyeksiSurplus = proyeksiKeuntunganBersih >= 0;
-
   // Gabungkan pemain yang hadir dan pemain yang pulang duluan agar semua yang berkewajiban membayar tercatat
   const allBilledPlayers = useMemo(() => {
     const list = [...presentPlayers];
@@ -3279,6 +3657,17 @@ const FinanceModal: React.FC<FinanceModalProps> = ({
     }
     return list;
   }, [presentPlayers, earlyDepartedPlayers]);
+
+  if (!isOpen) return null;
+
+  const totalPengeluaranLapangan = courtPrice * courtCount;
+  const totalPengeluaranShuttlecock = shuttlecockPrice * totalSessionShuttlecocks;
+  const totalPengeluaran = totalPengeluaranLapangan + totalPengeluaranShuttlecock;
+  const keuntunganBersih = totalPemasukanTerbayar - totalPengeluaran;
+  const proyeksiKeuntunganBersih = totalKas - totalPengeluaran;
+
+  const isSurplus = keuntunganBersih >= 0;
+  const isProyeksiSurplus = proyeksiKeuntunganBersih >= 0;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm animate-in fade-in duration-200">
@@ -3582,6 +3971,10 @@ const FinanceModal: React.FC<FinanceModalProps> = ({
 // 4e. SUBKOMPONEN MODAL: BOOKING PERTANDINGAN
 // ============================================================================
 
+function generateBookingId(): string {
+  return `b_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+}
+
 interface BookingModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -3592,6 +3985,7 @@ interface BookingModalProps {
   completedMatches: Record<number, CompletedMatchInfo>;
   fixedCourts: Record<string, { teamA: [string, string]; teamB: [string, string] }>;
   bookings: Booking[];
+  fixedPairs?: FixedPair[];
   onSaveBooking: (booking: Booking, slot: BookingSlotResult) => void;
   onDeleteBooking: (bookingId: string) => void;
   onReSearchBooking: (booking: Booking) => void;
@@ -3607,6 +4001,7 @@ const BookingModal: React.FC<BookingModalProps> = ({
   completedMatches,
   fixedCourts,
   bookings,
+  fixedPairs,
   onSaveBooking,
   onDeleteBooking,
   onReSearchBooking,
@@ -3631,10 +4026,10 @@ const BookingModal: React.FC<BookingModalProps> = ({
   // Set default players jika belum terpilih
   useEffect(() => {
     if (isOpen) {
-      if (!p0 && eligiblePlayers[0]) setP0(eligiblePlayers[0].id);
-      if (!p1 && eligiblePlayers[1]) setP1(eligiblePlayers[1].id);
-      if (!p2 && eligiblePlayers[2]) setP2(eligiblePlayers[2].id);
-      if (!p3 && eligiblePlayers[3]) setP3(eligiblePlayers[3].id);
+      setP0((prev) => prev || eligiblePlayers[0]?.id || "");
+      setP1((prev) => prev || eligiblePlayers[1]?.id || "");
+      setP2((prev) => prev || eligiblePlayers[2]?.id || "");
+      setP3((prev) => prev || eligiblePlayers[3]?.id || "");
       setToMatch(projectedMatchCount);
     }
   }, [isOpen, eligiblePlayers, projectedMatchCount]);
@@ -3657,7 +4052,7 @@ const BookingModal: React.FC<BookingModalProps> = ({
     }
 
     const booking: Booking = {
-      id: activeBookingId || `b_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      id: activeBookingId || generateBookingId(),
       playerIds: [p0, p1, p2, p3],
       fromMatch: Math.max(1, fromMatch),
       toMatch: Math.max(fromMatch, toMatch),
@@ -3670,6 +4065,7 @@ const BookingModal: React.FC<BookingModalProps> = ({
       courtCount,
       completedMatches,
       fixedCourts,
+      fixedPairs,
     });
 
     setSearchResults(results);
@@ -3678,7 +4074,7 @@ const BookingModal: React.FC<BookingModalProps> = ({
 
   const handleSelectSlot = (slot: BookingSlotResult) => {
     const booking: Booking = {
-      id: activeBookingId || `b_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      id: activeBookingId || generateBookingId(),
       playerIds: [p0, p1, p2, p3],
       fromMatch: Math.max(1, fromMatch),
       toMatch: Math.max(fromMatch, toMatch),
@@ -4058,6 +4454,11 @@ export default function BadmintonRotationApp() {
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [isBookingModalOpen, setIsBookingModalOpen] = useState<boolean>(false);
 
+  // State Pasangan Tetap (2 Pemain yang Selalu Satu Tim)
+  const [fixedPairs, setFixedPairs] = useState<FixedPair[]>([]);
+  const [pairPlayer1Id, setPairPlayer1Id] = useState<string>("");
+  const [pairPlayer2Id, setPairPlayer2Id] = useState<string>("");
+
   // State Popover Warning yang sedang terbuka (Key: "header" atau `${matchIndex}_c${courtNumber}`)
   const [openWarningKey, setOpenWarningKey] = useState<string | null>(null);
 
@@ -4099,6 +4500,7 @@ export default function BadmintonRotationApp() {
       if (saved.courtResults) setCourtResults(saved.courtResults);
       if (saved.fixedCourts) setFixedCourts(saved.fixedCourts);
       if (saved.bookings) setBookings(saved.bookings);
+      if (saved.fixedPairs) setFixedPairs(saved.fixedPairs);
       if (saved.earlyDepartures) {
         const cleaned: Record<string, EarlyDepartureInfo> = {};
         for (const [id, info] of Object.entries(saved.earlyDepartures)) {
@@ -4131,13 +4533,14 @@ export default function BadmintonRotationApp() {
       earlyDepartures,
       fixedCourts,
       bookings,
+      fixedPairs,
     });
   }, [
     isRestored,
     players, projectedMatchCount, courtCount, overrides,
     completedMatches, matchCourtShuttlecocks,
     customFees, paymentStatuses, courtPrice, shuttlecockPrice,
-    courtResults, earlyDepartures, fixedCourts, bookings,
+    courtResults, earlyDepartures, fixedCourts, bookings, fixedPairs,
   ]);
 
   const handleUpdatePlayerLevel = useCallback((playerId: string, newLevel: number | null) => {
@@ -4196,6 +4599,7 @@ export default function BadmintonRotationApp() {
       if (!target || target.isAdmin) return;
       if (confirm(`Hapus pemain "${target.name}"?`)) {
         setPlayers((prev) => prev.filter((p) => p.id !== playerId || p.isAdmin));
+        setFixedPairs((prev) => prev.filter((fp) => fp.player1Id !== playerId && fp.player2Id !== playerId));
       }
     },
     [players]
@@ -4213,6 +4617,7 @@ export default function BadmintonRotationApp() {
       )
     ) {
       setPlayers((prev) => prev.filter((p) => p.isAdmin));
+      setFixedPairs([]);
       setCustomFees((prev) => {
         const nextFees: Record<string, number> = {};
         players.filter((p) => p.isAdmin).forEach((admin) => {
@@ -4230,21 +4635,6 @@ export default function BadmintonRotationApp() {
     }
   }, [players]);
 
-  const handleResetToPreset = useCallback(() => {
-    if (confirm("Reset daftar pemain ke data contoh (termasuk Admin)?")) {
-      setPlayers(INITIAL_PLAYERS);
-      setCourtCount(2);
-      setOverrides({});
-      setCompletedMatches({});
-      setFixedCourts({});
-      setBookings([]);
-      setMatchCourtShuttlecocks({});
-      setCustomFees({});
-      setPaymentStatuses({});
-      setCourtResults({});
-    }
-  }, []);
-
   // ---- SESI MABAR BARU (reset semua + hapus localStorage) ----
   const handleNewSession = useCallback(() => {
     if (confirm("Mulai sesi mabar baru?\n\nSemua data sesi saat ini (pemain, match, pembayaran) akan dihapus.\n\nTip: Export dulu jika ingin menyimpan data sesi ini.")) {
@@ -4255,6 +4645,7 @@ export default function BadmintonRotationApp() {
       setCompletedMatches({});
       setFixedCourts({});
       setBookings([]);
+      setFixedPairs([]);
       setMatchCourtShuttlecocks({});
       setCustomFees({});
       setPaymentStatuses({});
@@ -4284,6 +4675,7 @@ export default function BadmintonRotationApp() {
       earlyDepartures,
       fixedCourts,
       bookings,
+      fixedPairs,
     };
     const json = JSON.stringify(sessionData, null, 2);
     const blob = new Blob([json], { type: "application/json" });
@@ -4305,7 +4697,7 @@ export default function BadmintonRotationApp() {
     players, projectedMatchCount, courtCount, overrides,
     completedMatches, matchCourtShuttlecocks,
     customFees, paymentStatuses, courtPrice, shuttlecockPrice,
-    courtResults, earlyDepartures, fixedCourts, bookings,
+    courtResults, earlyDepartures, fixedCourts, bookings, fixedPairs,
   ]);
 
   // ---- IMPORT DATA dari file JSON ----
@@ -4336,6 +4728,7 @@ export default function BadmintonRotationApp() {
         setCompletedMatches(data.completedMatches ?? {});
         setFixedCourts(data.fixedCourts ?? {});
         setBookings(data.bookings ?? []);
+        setFixedPairs(data.fixedPairs ?? []);
         setMatchCourtShuttlecocks(data.matchCourtShuttlecocks ?? {});
         setCustomFees(data.customFees ?? {});
         setPaymentStatuses(data.paymentStatuses ?? {});
@@ -4722,6 +5115,41 @@ export default function BadmintonRotationApp() {
     });
   }, [players]);
 
+  const pairedPlayerIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const fp of fixedPairs) {
+      set.add(fp.player1Id);
+      set.add(fp.player2Id);
+    }
+    return set;
+  }, [fixedPairs]);
+
+  const handleAddFixedPair = useCallback(() => {
+    if (!pairPlayer1Id || !pairPlayer2Id) return;
+    if (pairPlayer1Id === pairPlayer2Id) {
+      alert("Pilih 2 pemain yang berbeda.");
+      return;
+    }
+    if (pairedPlayerIdSet.has(pairPlayer1Id) || pairedPlayerIdSet.has(pairPlayer2Id)) {
+      alert("Salah satu atau kedua pemain sudah memiliki pasangan tetap. Satu pemain hanya boleh berada di 1 pasangan.");
+      return;
+    }
+    setFixedPairs((prev) => [
+      ...prev,
+      {
+        id: `pair_${Date.now()}`,
+        player1Id: pairPlayer1Id,
+        player2Id: pairPlayer2Id,
+      },
+    ]);
+    setPairPlayer1Id("");
+    setPairPlayer2Id("");
+  }, [pairPlayer1Id, pairPlayer2Id, pairedPlayerIdSet]);
+
+  const handleDeleteFixedPair = useCallback((pairId: string) => {
+    setFixedPairs((prev) => prev.filter((fp) => fp.id !== pairId));
+  }, []);
+
   const projections = useMemo(() => {
     return generateMatchProjections(
       players,
@@ -4729,12 +5157,13 @@ export default function BadmintonRotationApp() {
       overrides,
       courtCount,
       completedMatches,
-      fixedCourts
+      fixedCourts,
+      fixedPairs
     );
-  }, [players, projectedMatchCount, overrides, courtCount, completedMatches, fixedCourts]);
+  }, [players, projectedMatchCount, overrides, courtCount, completedMatches, fixedCourts, fixedPairs]);
 
   // Analisis warning pada seluruh proyeksi
-  const warnings = useMemo(() => analyzeProjections(projections, players), [projections, players]);
+  const warnings = useMemo(() => analyzeProjections(projections, players, fixedPairs), [projections, players, fixedPairs]);
   const warningsByMatch = useMemo(() => {
     const map = new Map<number, ProjectionWarning[]>();
     for (const w of warnings) {
@@ -5364,9 +5793,11 @@ export default function BadmintonRotationApp() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl overflow-hidden border border-emerald-400/30 flex items-center justify-center bg-slate-900 shadow-sm shrink-0">
-              <img
+              <Image
                 src="/photo-logo-daysmash.jpg"
                 alt="DaySmash Logo"
+                width={36}
+                height={36}
                 className="w-full h-full object-cover"
               />
             </div>
@@ -6030,6 +6461,7 @@ export default function BadmintonRotationApp() {
                                     >
                                       <span className={courtResult?.losingTeam === "teamA" ? "text-slate-400 line-through decoration-slate-400 inline-flex items-center gap-0.5" : "text-slate-800 inline-flex items-center gap-0.5 font-bold"}>
                                         {pA1?.isAdmin && <span className="mr-0.5" title="Admin / Host">👑</span>}
+                                        {pairedPlayerIdSet.has(pA1?.id ?? "") && <span title="Pasangan Tetap" className="mr-0.5 text-xs select-none">🔗</span>}
                                         <span>{pA1?.name}</span>
                                         {courtResult?.losingTeam === "teamA" && courtResult?.refereePlayerId === pA1?.id && (
                                           <span
@@ -6043,6 +6475,7 @@ export default function BadmintonRotationApp() {
                                       <span className="text-slate-400 font-normal text-xs">&amp;</span>
                                       <span className={courtResult?.losingTeam === "teamA" ? "text-slate-400 line-through decoration-slate-400 inline-flex items-center gap-0.5" : "text-slate-800 inline-flex items-center gap-0.5 font-bold"}>
                                         {pA2?.isAdmin && <span className="mr-0.5" title="Admin / Host">👑</span>}
+                                        {pairedPlayerIdSet.has(pA2?.id ?? "") && <span title="Pasangan Tetap" className="mr-0.5 text-xs select-none">🔗</span>}
                                         <span>{pA2?.name}</span>
                                         {courtResult?.losingTeam === "teamA" && courtResult?.refereePlayerId === pA2?.id && (
                                           <span
@@ -6085,6 +6518,7 @@ export default function BadmintonRotationApp() {
                                     >
                                       <span className={courtResult?.losingTeam === "teamB" ? "text-slate-400 line-through decoration-slate-400 inline-flex items-center gap-0.5" : "text-slate-800 inline-flex items-center gap-0.5 font-bold"}>
                                         {pB1?.isAdmin && <span className="mr-0.5" title="Admin / Host">👑</span>}
+                                        {pairedPlayerIdSet.has(pB1?.id ?? "") && <span title="Pasangan Tetap" className="mr-0.5 text-xs select-none">🔗</span>}
                                         <span>{pB1?.name}</span>
                                         {courtResult?.losingTeam === "teamB" && courtResult?.refereePlayerId === pB1?.id && (
                                           <span
@@ -6098,6 +6532,7 @@ export default function BadmintonRotationApp() {
                                       <span className="text-slate-400 font-normal text-xs">&amp;</span>
                                       <span className={courtResult?.losingTeam === "teamB" ? "text-slate-400 line-through decoration-slate-400 inline-flex items-center gap-0.5" : "text-slate-800 inline-flex items-center gap-0.5 font-bold"}>
                                         {pB2?.isAdmin && <span className="mr-0.5" title="Admin / Host">👑</span>}
+                                        {pairedPlayerIdSet.has(pB2?.id ?? "") && <span title="Pasangan Tetap" className="mr-0.5 text-xs select-none">🔗</span>}
                                         <span>{pB2?.name}</span>
                                         {courtResult?.losingTeam === "teamB" && courtResult?.refereePlayerId === pB2?.id && (
                                           <span
@@ -6825,6 +7260,108 @@ export default function BadmintonRotationApp() {
               </button>
             </form>
 
+            {/* Bagian Pasangan Tetap */}
+            <div className="bg-[#DFE7EF]/80 border border-slate-300/70 rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                    <span>🔗</span>
+                    <span>Pasangan Tetap</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    2 pemain yang selalu satu tim di lapangan yang sama. Keduanya main bersama atau menunggu bersama.
+                  </p>
+                </div>
+                {fixedPairs.length > 0 && (
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold border border-emerald-300">
+                    {fixedPairs.length} Pasang
+                  </span>
+                )}
+              </div>
+
+              {/* Form Tambah Pasangan */}
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={pairPlayer1Id}
+                  onChange={(e) => setPairPlayer1Id(e.target.value)}
+                  className="bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-emerald-500 cursor-pointer min-w-[150px]"
+                >
+                  <option value="">Pilih Pemain 1...</option>
+                  {players
+                    .filter((p) => !p.isAdmin)
+                    .map((p) => {
+                      const isPaired = pairedPlayerIdSet.has(p.id);
+                      return (
+                        <option key={p.id} value={p.id} disabled={isPaired}>
+                          {p.name} {isPaired ? "(Sudah Berpasangan)" : `(Lvl ${p.level ?? "-"})`}
+                        </option>
+                      );
+                    })}
+                </select>
+
+                <span className="text-xs font-bold text-slate-400">&amp;</span>
+
+                <select
+                  value={pairPlayer2Id}
+                  onChange={(e) => setPairPlayer2Id(e.target.value)}
+                  className="bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-emerald-500 cursor-pointer min-w-[150px]"
+                >
+                  <option value="">Pilih Pemain 2...</option>
+                  {players
+                    .filter((p) => !p.isAdmin)
+                    .map((p) => {
+                      const isPaired = pairedPlayerIdSet.has(p.id);
+                      return (
+                        <option key={p.id} value={p.id} disabled={isPaired}>
+                          {p.name} {isPaired ? "(Sudah Berpasangan)" : `(Lvl ${p.level ?? "-"})`}
+                        </option>
+                      );
+                    })}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={handleAddFixedPair}
+                  disabled={!pairPlayer1Id || !pairPlayer2Id || pairPlayer1Id === pairPlayer2Id}
+                  className="px-4 py-2 bg-teal-600 hover:bg-teal-500 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold transition shadow-sm cursor-pointer inline-flex items-center gap-1"
+                >
+                  <span>🔗</span>
+                  <span>Pasangkan</span>
+                </button>
+              </div>
+
+              {/* Daftar Pasangan Terdaftar */}
+              {fixedPairs.length === 0 ? (
+                <p className="text-[11px] text-slate-400 italic">Belum ada pasangan tetap yang didaftarkan.</p>
+              ) : (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {fixedPairs.map((fp) => {
+                    const p1 = playerMap.get(fp.player1Id);
+                    const p2 = playerMap.get(fp.player2Id);
+                    return (
+                      <div
+                        key={fp.id}
+                        className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white border border-slate-300 shadow-sm text-xs font-semibold text-slate-800"
+                      >
+                        <span className="text-teal-600 font-bold">🔗</span>
+                        <span>
+                          {p1?.name ?? fp.player1Id} &amp; {p2?.name ?? fp.player2Id}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteFixedPair(fp.id)}
+                          className="text-slate-400 hover:text-rose-600 ml-1 transition p-0.5 rounded cursor-pointer font-bold"
+                          title="Hapus Pasangan"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* Tabel Daftar Pemain Terdaftar */}
             <div className="overflow-x-auto rounded-xl border border-slate-300/70">
               <table className="w-full text-left text-xs">
@@ -7200,6 +7737,7 @@ export default function BadmintonRotationApp() {
         completedMatches={completedMatches}
         fixedCourts={fixedCourts}
         bookings={bookings}
+        fixedPairs={fixedPairs}
         onSaveBooking={handleSaveBooking}
         onDeleteBooking={handleDeleteBooking}
         onReSearchBooking={handleReSearchBooking}
@@ -7238,7 +7776,7 @@ export default function BadmintonRotationApp() {
                   <span>Konfirmasi Pengosongan Lapangan</span>
                 </div>
                 <p className="text-slate-600">
-                  Pertandingan di <strong>Lapangan {courtToDelete.courtNum}</strong> pada <strong>Match {courtToDelete.matchIdx}</strong> akan dihapus dan tertulis <em>"- Lapangan Kosong -"</em>.
+                  Pertandingan di <strong>Lapangan {courtToDelete.courtNum}</strong> pada <strong>Match {courtToDelete.matchIdx}</strong> akan dihapus dan tertulis <em>&quot;- Lapangan Kosong -&quot;</em>.
                 </p>
               </div>
 
