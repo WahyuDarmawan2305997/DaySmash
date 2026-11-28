@@ -43,6 +43,14 @@ export interface FixedPair {
 }
 
 /**
+ * Squad Tetap (4 Pemain yang Selalu Bermain Bersama di Satu Lapangan)
+ */
+export interface FixedSquad {
+  id: string;
+  playerIds: [string, string, string, string];
+}
+
+/**
  * Pertandingan di 1 Lapangan (Court)
  */
 export interface CourtMatch {
@@ -283,6 +291,7 @@ interface SessionData {
   completedCourtsData?: Record<string, { teamA: [string, string]; teamB: [string, string] }>;
   bookings?: Booking[];
   fixedPairs?: FixedPair[];
+  fixedSquads?: FixedSquad[];
 }
 
 function loadSession(): Partial<SessionData> | null {
@@ -456,15 +465,39 @@ function optimizeCourtPairing(
   fourPlayers: [Player, Player, Player, Player],
   currentMatchIndex: number,
   partnerHistory: Map<string, Map<string, number[]>>,
-  opponentHistory: Map<string, Map<string, number[]>>
+  opponentHistory: Map<string, Map<string, number[]>>,
+  fixedPairMap?: Map<string, string>
 ): { teamA: [Player, Player]; teamB: [Player, Player]; penalty: number } {
   const [p0, p1, p2, p3] = fourPlayers;
 
-  const pairingOptions: Array<[[Player, Player], [Player, Player]]> = [
+  const allOptions: Array<[[Player, Player], [Player, Player]]> = [
     [[p0, p1], [p2, p3]],
     [[p0, p2], [p1, p3]],
     [[p0, p3], [p1, p2]],
   ];
+
+  // Jika ada pasangan tetap di antara ke-4 pemain, pertahankan mereka di tim yang sama
+  let pairingOptions = allOptions;
+  if (fixedPairMap && fixedPairMap.size > 0) {
+    const fourIds = new Set(fourPlayers.map((p) => p.id));
+    const filtered = allOptions.filter(([teamA, teamB]) => {
+      for (const p of fourPlayers) {
+        const partnerId = fixedPairMap.get(p.id);
+        if (partnerId && fourIds.has(partnerId)) {
+          const inA = teamA[0].id === p.id || teamA[1].id === p.id;
+          const partnerInA = teamA[0].id === partnerId || teamA[1].id === partnerId;
+          if (inA !== partnerInA) return false;
+          const inB = teamB[0].id === p.id || teamB[1].id === p.id;
+          const partnerInB = teamB[0].id === partnerId || teamB[1].id === partnerId;
+          if (inB !== partnerInB) return false;
+        }
+      }
+      return true;
+    });
+    if (filtered.length > 0) {
+      pairingOptions = filtered;
+    }
+  }
 
   let bestOption = pairingOptions[0];
   let minPenalty = Infinity;
@@ -475,7 +508,8 @@ function optimizeCourtPairing(
       teamB,
       currentMatchIndex,
       partnerHistory,
-      opponentHistory
+      opponentHistory,
+      fixedPairMap
     );
     if (penalty < minPenalty) {
       minPenalty = penalty;
@@ -741,9 +775,9 @@ function optimizeMultiCourtPairings(
 
 interface UnitForSelection {
   id: string;
-  type: "pair" | "single";
+  type: "squad" | "pair" | "single";
   players: Player[];
-  size: 2 | 1;
+  size: 4 | 2 | 1;
   wait: number;
   played: number;
   arrivalOrder: number;
@@ -754,7 +788,8 @@ function selectUnitsForMatch(
   units: UnitForSelection[],
   slotsNeeded: number,
   matchIdx: number,
-  targetPairsPerMatch: number
+  targetPairsPerMatch: number,
+  targetSquadsPerMatch: number = 0
 ): UnitForSelection[] {
   const validSubsets: UnitForSelection[][] = [];
 
@@ -773,13 +808,13 @@ function selectUnitsForMatch(
 
   if (validSubsets.length === 0) return [];
 
-  const totalWaitGe2 = units.filter((u) => u.wait >= 2).length;
+  const totalWaitGe2 = units.filter((u) => u.wait >= 2).reduce((sum, u) => sum + u.size, 0);
   let bestSubset = validSubsets[0];
   let bestScore = -Infinity;
 
   for (const subset of validSubsets) {
     let score = 0;
-    const waitGe2InSubset = subset.filter((u) => u.wait >= 2).length;
+    const waitGe2InSubset = subset.filter((u) => u.wait >= 2).reduce((sum, u) => sum + u.size, 0);
     score -= (totalWaitGe2 - waitGe2InSubset) * 100_000_000;
 
     if (matchIdx > 1) {
@@ -795,6 +830,11 @@ function selectUnitsForMatch(
 
     const pairsInSubset = subset.filter((u) => u.type === "pair").length;
     score -= Math.abs(pairsInSubset - targetPairsPerMatch) * 500;
+
+    if (targetSquadsPerMatch > 0) {
+      const squadsInSubset = subset.filter((u) => u.type === "squad").length;
+      score -= Math.abs(squadsInSubset - targetSquadsPerMatch) * 500;
+    }
 
     for (const u of subset) {
       score += u.priorityScore * u.size;
@@ -827,7 +867,8 @@ export function generateMatchProjections(
   courtCount: number = 2,
   completedMatches: Record<number, CompletedMatchInfo> = {},
   fixedCourts: Record<string, { teamA: [string, string]; teamB: [string, string] }> = {},
-  fixedPairs: FixedPair[] = []
+  fixedPairs: FixedPair[] = [],
+  fixedSquads: FixedSquad[] = []
 ): MatchProjection[] {
   const activePlayers = allPlayers
     .filter((p) => p.isPresent)
@@ -875,11 +916,21 @@ export function generateMatchProjections(
 
   const results: MatchProjection[] = [];
 
+  const unitMemberPlayerIds = new Set<string>();
+  for (const fp of fixedPairs) {
+    unitMemberPlayerIds.add(fp.player1Id);
+    unitMemberPlayerIds.add(fp.player2Id);
+  }
+  for (const fs of fixedSquads) {
+    fs.playerIds.forEach((id) => unitMemberPlayerIds.add(id));
+  }
+
   for (let m = 1; m <= projectionCount; m++) {
     const isCompleted = Boolean(completedMatches[m]);
     const completedData = completedMatches[m];
     const isOverridden = Boolean(overrides[m]);
     const playingIds = new Set<string>();
+    const activeUnitAdminIds = new Set<string>();
     const courtMatches: (CourtMatch | null)[] = [];
 
     const waitCountsSnapshot: Record<string, number> = {};
@@ -994,15 +1045,18 @@ export function generateMatchProjections(
       }
 
       // Update pemain yang menunggu pada match selesai ini
+      // Pemain yang baru datang setelah match ini selesai (tidak ada di lockedPlaying maupun lockedWaiting)
+      // tidak dihitung menunggu pada match yang sudah selesai ini.
+      const hasExplicitWaitingList = Array.isArray(completedData.waitingPlayerIds);
       const waitingList: string[] = [];
       for (const player of activePlayers) {
         if (playingIds.has(player.id)) continue;
 
         playerCourts[player.id] = null;
 
-        if (lockedWaiting.has(player.id) || !lockedPlaying.has(player.id)) {
+        if (lockedWaiting.has(player.id) || (!hasExplicitWaitingList && !lockedPlaying.has(player.id))) {
           waitingList.push(player.id);
-          if (!player.isAdmin) {
+          if (!player.isAdmin || unitMemberPlayerIds.has(player.id)) {
             currentWaitCount.set(
               player.id,
               (currentWaitCount.get(player.id) || 0) + 1
@@ -1158,9 +1212,61 @@ export function generateMatchProjections(
       courtsResult.forEach((cm) => courtMatches.push(cm));
     } else {
       // KASUS B: GENERATE OTOMATIS
-      // Pemain reguler yang eligible (Admin TIDAK ikut draft otomatis)
+      // Pemain reguler yang eligible (Admin TIDAK ikut draft otomatis sebagai single,
+      // namun Admin BISA ikut jika tergabung dalam Pasangan Tetap atau Squad Tetap yang aktif)
       const autoEligiblePlayers = activePlayers.filter((p) => !p.isAdmin);
-      const eligibleCount = autoEligiblePlayers.length;
+      const hasFixedPairs = fixedPairs && fixedPairs.length > 0;
+      const hasFixedSquads = fixedSquads && fixedSquads.length > 0;
+      const activeSquadsInMatch: FixedSquad[] = [];
+      const activeSquadPlayerIds = new Set<string>();
+
+      if (hasFixedSquads) {
+        for (const fs of fixedSquads) {
+          const members = fs.playerIds.map((id) => playerMap.get(id));
+          if (
+            members.length === 4 &&
+            members.every(
+              (p): p is Player =>
+                Boolean(p && p.isPresent && !playingIds.has(p.id))
+            ) &&
+            new Set(fs.playerIds).size === 4 &&
+            fs.playerIds.every((id) => !activeSquadPlayerIds.has(id))
+          ) {
+            activeSquadsInMatch.push(fs);
+            fs.playerIds.forEach((id) => {
+              activeSquadPlayerIds.add(id);
+              if (playerMap.get(id)?.isAdmin) activeUnitAdminIds.add(id);
+            });
+          }
+        }
+      }
+
+      const activePairsInMatch: FixedPair[] = [];
+      const activePairedPlayerIds = new Set<string>();
+      const allFixedPairMap = new Map<string, string>();
+
+      if (hasFixedPairs) {
+        for (const fp of fixedPairs) {
+          allFixedPairMap.set(fp.player1Id, fp.player2Id);
+          allFixedPairMap.set(fp.player2Id, fp.player1Id);
+          const p1 = playerMap.get(fp.player1Id);
+          const p2 = playerMap.get(fp.player2Id);
+          if (
+            p1 && p2 &&
+            p1.isPresent && p2.isPresent &&
+            !playingIds.has(p1.id) && !playingIds.has(p2.id) &&
+            !activeSquadPlayerIds.has(p1.id) && !activeSquadPlayerIds.has(p2.id)
+          ) {
+            activePairsInMatch.push(fp);
+            activePairedPlayerIds.add(fp.player1Id);
+            activePairedPlayerIds.add(fp.player2Id);
+            if (p1.isAdmin) activeUnitAdminIds.add(p1.id);
+            if (p2.isAdmin) activeUnitAdminIds.add(p2.id);
+          }
+        }
+      }
+
+      const eligibleCount = autoEligiblePlayers.length + activeUnitAdminIds.size;
       const maxCourtsPossible = Math.floor(eligibleCount / 4);
       const courtsToRun = Math.min(courtCount, maxCourtsPossible);
 
@@ -1182,31 +1288,35 @@ export function generateMatchProjections(
       }
 
       const slotsNeeded = courtsToRun * 4;
-
       let selectedPlayers: Player[] = [];
-      const hasFixedPairs = fixedPairs && fixedPairs.length > 0;
-      const activePairsInMatch: FixedPair[] = [];
-      const activePairedPlayerIds = new Set<string>();
 
-      if (hasFixedPairs) {
-        for (const fp of fixedPairs) {
-          const p1 = playerMap.get(fp.player1Id);
-          const p2 = playerMap.get(fp.player2Id);
-          if (
-            p1 && p2 &&
-            p1.isPresent && p2.isPresent &&
-            !p1.isAdmin && !p2.isAdmin &&
-            !playingIds.has(p1.id) && !playingIds.has(p2.id)
-          ) {
-            activePairsInMatch.push(fp);
-            activePairedPlayerIds.add(fp.player1Id);
-            activePairedPlayerIds.add(fp.player2Id);
-          }
-        }
-      }
-
-      if (hasFixedPairs && activePairsInMatch.length > 0) {
+      if (activeSquadsInMatch.length > 0 || activePairsInMatch.length > 0) {
         const units: UnitForSelection[] = [];
+
+        for (const fs of activeSquadsInMatch) {
+          const members = fs.playerIds.map((id) => playerMap.get(id)!);
+          const wait = Math.max(...members.map((p) => currentWaitCount.get(p.id) || 0));
+          const played = Math.max(...members.map((p) => currentMatchesPlayed.get(p.id) || 0));
+          const arrival = Math.min(...members.map((p) => p.arrivalOrder));
+
+          let priorityScore = 0;
+          if (wait >= 2) priorityScore += 1_000_000 + (wait - 2) * 50_000;
+          else if (wait === 1) priorityScore += 10_000;
+          priorityScore -= played * 150;
+          priorityScore -= arrival * 0.05;
+
+          units.push({
+            id: fs.id,
+            type: "squad",
+            players: members,
+            size: 4,
+            wait,
+            played,
+            arrivalOrder: arrival,
+            priorityScore,
+          });
+        }
+
         for (const fp of activePairsInMatch) {
           const p1 = playerMap.get(fp.player1Id)!;
           const p2 = playerMap.get(fp.player2Id)!;
@@ -1238,7 +1348,7 @@ export function generateMatchProjections(
         }
 
         for (const p of autoEligiblePlayers) {
-          if (activePairedPlayerIds.has(p.id)) continue;
+          if (activeSquadPlayerIds.has(p.id) || activePairedPlayerIds.has(p.id)) continue;
           const wait = currentWaitCount.get(p.id) || 0;
           const played = currentMatchesPlayed.get(p.id) || 0;
           const arrival = p.arrivalOrder;
@@ -1263,11 +1373,117 @@ export function generateMatchProjections(
 
         units.sort((a, b) => b.priorityScore - a.priorityScore);
         const targetPairs = Math.round(activePairsInMatch.length / 2);
-        const selectedUnits = selectUnitsForMatch(units, slotsNeeded, m, targetPairs);
+        const targetSquads = Math.round(activeSquadsInMatch.length / 2);
+        const selectedUnits = selectUnitsForMatch(units, slotsNeeded, m, targetPairs, targetSquads);
         selectedPlayers = selectedUnits.flatMap((u) => u.players);
         selectedPlayers.forEach((p) => playingIds.add(p.id));
 
-        if (courtsToRun === 1) {
+        const selectedSquads = selectedUnits.filter((u) => u.type === "squad");
+        const nonSquadPlayers = selectedUnits
+          .filter((u) => u.type !== "squad")
+          .flatMap((u) => u.players);
+
+        if (selectedSquads.length > 0) {
+          let courtNum = 1;
+          for (const sq of selectedSquads) {
+            const opt = optimizeCourtPairing(
+              sq.players as [Player, Player, Player, Player],
+              m,
+              partnerHistory,
+              opponentHistory,
+              allFixedPairMap
+            );
+            const teamALvl = (opt.teamA[0].level ?? 0) + (opt.teamA[1].level ?? 0);
+            const teamBLvl = (opt.teamB[0].level ?? 0) + (opt.teamB[1].level ?? 0);
+            courtMatches.push({
+              courtNumber: courtNum++,
+              teamA: { player1Id: opt.teamA[0].id, player2Id: opt.teamA[1].id },
+              teamB: { player1Id: opt.teamB[0].id, player2Id: opt.teamB[1].id },
+              teamALevel: teamALvl,
+              teamBLevel: teamBLvl,
+              levelDiff: Math.abs(teamALvl - teamBLvl),
+              isOverridden: false,
+            });
+          }
+
+          const remainingCourts = courtsToRun - selectedSquads.length;
+          if (remainingCourts === 1 && nonSquadPlayers.length === 4) {
+            const opt = optimizeCourtPairing(
+              nonSquadPlayers as [Player, Player, Player, Player],
+              m,
+              partnerHistory,
+              opponentHistory,
+              allFixedPairMap
+            );
+            const teamALvl = (opt.teamA[0].level ?? 0) + (opt.teamA[1].level ?? 0);
+            const teamBLvl = (opt.teamB[0].level ?? 0) + (opt.teamB[1].level ?? 0);
+            courtMatches.push({
+              courtNumber: courtNum++,
+              teamA: { player1Id: opt.teamA[0].id, player2Id: opt.teamA[1].id },
+              teamB: { player1Id: opt.teamB[0].id, player2Id: opt.teamB[1].id },
+              teamALevel: teamALvl,
+              teamBLevel: teamBLvl,
+              levelDiff: Math.abs(teamALvl - teamBLvl),
+              isOverridden: false,
+            });
+          } else if (remainingCourts === 2 && nonSquadPlayers.length === 8) {
+            const opt = optimizeTwoCourtPairingsWithFixedPairs(
+              nonSquadPlayers,
+              m,
+              partnerHistory,
+              opponentHistory,
+              activePairsInMatch
+            );
+            const c1ALvl = (opt.court1.teamA[0].level ?? 0) + (opt.court1.teamA[1].level ?? 0);
+            const c1BLvl = (opt.court1.teamB[0].level ?? 0) + (opt.court1.teamB[1].level ?? 0);
+            const c2ALvl = (opt.court2.teamA[0].level ?? 0) + (opt.court2.teamA[1].level ?? 0);
+            const c2BLvl = (opt.court2.teamB[0].level ?? 0) + (opt.court2.teamB[1].level ?? 0);
+            courtMatches.push({
+              courtNumber: courtNum++,
+              teamA: { player1Id: opt.court1.teamA[0].id, player2Id: opt.court1.teamA[1].id },
+              teamB: { player1Id: opt.court1.teamB[0].id, player2Id: opt.court1.teamB[1].id },
+              teamALevel: c1ALvl,
+              teamBLevel: c1BLvl,
+              levelDiff: Math.abs(c1ALvl - c1BLvl),
+              isOverridden: false,
+            });
+            courtMatches.push({
+              courtNumber: courtNum++,
+              teamA: { player1Id: opt.court2.teamA[0].id, player2Id: opt.court2.teamA[1].id },
+              teamB: { player1Id: opt.court2.teamB[0].id, player2Id: opt.court2.teamB[1].id },
+              teamALevel: c2ALvl,
+              teamBLevel: c2BLvl,
+              levelDiff: Math.abs(c2ALvl - c2BLvl),
+              isOverridden: false,
+            });
+          } else if (remainingCourts >= 3 && nonSquadPlayers.length === remainingCourts * 4) {
+            const multiOpts = optimizeMultiCourtPairings(
+              nonSquadPlayers,
+              remainingCourts,
+              m,
+              partnerHistory,
+              opponentHistory
+            );
+            for (let i = 0; i < remainingCourts; i++) {
+              const opt = multiOpts[i];
+              const tALvl = (opt.teamA[0].level ?? 0) + (opt.teamA[1].level ?? 0);
+              const tBLvl = (opt.teamB[0].level ?? 0) + (opt.teamB[1].level ?? 0);
+              courtMatches.push({
+                courtNumber: courtNum++,
+                teamA: { player1Id: opt.teamA[0].id, player2Id: opt.teamA[1].id },
+                teamB: { player1Id: opt.teamB[0].id, player2Id: opt.teamB[1].id },
+                teamALevel: tALvl,
+                teamBLevel: tBLvl,
+                levelDiff: Math.abs(tALvl - tBLvl),
+                isOverridden: false,
+              });
+            }
+          }
+
+          for (let c = courtNum; c <= courtCount; c++) {
+            courtMatches.push(null);
+          }
+        } else if (courtsToRun === 1) {
           const pairInCourt = activePairsInMatch.find(
             (fp) => selectedPlayers.some((p) => p.id === fp.player1Id) && selectedPlayers.some((p) => p.id === fp.player2Id)
           );
@@ -1519,8 +1735,8 @@ export function generateMatchProjections(
         playerCourts[player.id] = null;
         waitingPlayerIds.push(player.id);
         // Pemain biasa: tambah waitCount
-        // Admin: tidak ikut auto-draft, jadi waitCount tetap 0
-        if (!player.isAdmin) {
+        // Admin: tidak ikut auto-draft (waitCount 0), kecuali sedang tergabung dalam Pasangan/Squad Tetap
+        if (!player.isAdmin || activeUnitAdminIds.has(player.id)) {
           currentWaitCount.set(
             player.id,
             (currentWaitCount.get(player.id) || 0) + 1
@@ -1731,9 +1947,10 @@ export function findBestBookingSlots(
     completedMatches: Record<number, CompletedMatchInfo>;
     fixedCourts: Record<string, { teamA: [string, string]; teamB: [string, string] }>;
     fixedPairs?: FixedPair[];
+    fixedSquads?: FixedSquad[];
   }
 ): BookingSlotResult[] {
-  const { players, projectedMatchCount, overrides, courtCount, completedMatches, fixedCourts, fixedPairs = [] } = context;
+  const { players, projectedMatchCount, overrides, courtCount, completedMatches, fixedCourts, fixedPairs = [], fixedSquads = [] } = context;
   const [p0, p1, p2, p3] = booking.playerIds;
   const candidatePairings: [[string, string], [string, string]][] = [
     [[p0, p1], [p2, p3]],
@@ -1797,7 +2014,8 @@ export function findBestBookingSlots(
           courtCount,
           completedMatches,
           tempFixed,
-          fixedPairs
+          fixedPairs,
+          fixedSquads
         );
 
         const tempWarnings = analyzeProjections(tempProjections, players, fixedPairs);
@@ -3986,6 +4204,7 @@ interface BookingModalProps {
   fixedCourts: Record<string, { teamA: [string, string]; teamB: [string, string] }>;
   bookings: Booking[];
   fixedPairs?: FixedPair[];
+  fixedSquads?: FixedSquad[];
   onSaveBooking: (booking: Booking, slot: BookingSlotResult) => void;
   onDeleteBooking: (bookingId: string) => void;
   onReSearchBooking: (booking: Booking) => void;
@@ -4002,6 +4221,7 @@ const BookingModal: React.FC<BookingModalProps> = ({
   fixedCourts,
   bookings,
   fixedPairs,
+  fixedSquads,
   onSaveBooking,
   onDeleteBooking,
   onReSearchBooking,
@@ -4066,6 +4286,7 @@ const BookingModal: React.FC<BookingModalProps> = ({
       completedMatches,
       fixedCourts,
       fixedPairs,
+      fixedSquads,
     });
 
     setSearchResults(results);
@@ -4459,6 +4680,10 @@ export default function BadmintonRotationApp() {
   const [pairPlayer1Id, setPairPlayer1Id] = useState<string>("");
   const [pairPlayer2Id, setPairPlayer2Id] = useState<string>("");
 
+  // State Squad Tetap (4 Pemain yang Selalu Bermain Bersama di Satu Lapangan)
+  const [fixedSquads, setFixedSquads] = useState<FixedSquad[]>([]);
+  const [squadPlayerIds, setSquadPlayerIds] = useState<[string, string, string, string]>(["", "", "", ""]);
+
   // State Popover Warning yang sedang terbuka (Key: "header" atau `${matchIndex}_c${courtNumber}`)
   const [openWarningKey, setOpenWarningKey] = useState<string | null>(null);
 
@@ -4501,6 +4726,7 @@ export default function BadmintonRotationApp() {
       if (saved.fixedCourts) setFixedCourts(saved.fixedCourts);
       if (saved.bookings) setBookings(saved.bookings);
       if (saved.fixedPairs) setFixedPairs(saved.fixedPairs);
+      if (saved.fixedSquads) setFixedSquads(saved.fixedSquads);
       if (saved.earlyDepartures) {
         const cleaned: Record<string, EarlyDepartureInfo> = {};
         for (const [id, info] of Object.entries(saved.earlyDepartures)) {
@@ -4534,13 +4760,14 @@ export default function BadmintonRotationApp() {
       fixedCourts,
       bookings,
       fixedPairs,
+      fixedSquads,
     });
   }, [
     isRestored,
     players, projectedMatchCount, courtCount, overrides,
     completedMatches, matchCourtShuttlecocks,
     customFees, paymentStatuses, courtPrice, shuttlecockPrice,
-    courtResults, earlyDepartures, fixedCourts, bookings, fixedPairs,
+    courtResults, earlyDepartures, fixedCourts, bookings, fixedPairs, fixedSquads,
   ]);
 
   const handleUpdatePlayerLevel = useCallback((playerId: string, newLevel: number | null) => {
@@ -4600,6 +4827,7 @@ export default function BadmintonRotationApp() {
       if (confirm(`Hapus pemain "${target.name}"?`)) {
         setPlayers((prev) => prev.filter((p) => p.id !== playerId || p.isAdmin));
         setFixedPairs((prev) => prev.filter((fp) => fp.player1Id !== playerId && fp.player2Id !== playerId));
+        setFixedSquads((prev) => prev.filter((fs) => !fs.playerIds.includes(playerId)));
       }
     },
     [players]
@@ -4618,6 +4846,7 @@ export default function BadmintonRotationApp() {
     ) {
       setPlayers((prev) => prev.filter((p) => p.isAdmin));
       setFixedPairs([]);
+      setFixedSquads([]);
       setCustomFees((prev) => {
         const nextFees: Record<string, number> = {};
         players.filter((p) => p.isAdmin).forEach((admin) => {
@@ -4646,6 +4875,7 @@ export default function BadmintonRotationApp() {
       setFixedCourts({});
       setBookings([]);
       setFixedPairs([]);
+      setFixedSquads([]);
       setMatchCourtShuttlecocks({});
       setCustomFees({});
       setPaymentStatuses({});
@@ -4676,6 +4906,7 @@ export default function BadmintonRotationApp() {
       fixedCourts,
       bookings,
       fixedPairs,
+      fixedSquads,
     };
     const json = JSON.stringify(sessionData, null, 2);
     const blob = new Blob([json], { type: "application/json" });
@@ -4697,7 +4928,7 @@ export default function BadmintonRotationApp() {
     players, projectedMatchCount, courtCount, overrides,
     completedMatches, matchCourtShuttlecocks,
     customFees, paymentStatuses, courtPrice, shuttlecockPrice,
-    courtResults, earlyDepartures, fixedCourts, bookings, fixedPairs,
+    courtResults, earlyDepartures, fixedCourts, bookings, fixedPairs, fixedSquads,
   ]);
 
   // ---- IMPORT DATA dari file JSON ----
@@ -4729,6 +4960,7 @@ export default function BadmintonRotationApp() {
         setFixedCourts(data.fixedCourts ?? {});
         setBookings(data.bookings ?? []);
         setFixedPairs(data.fixedPairs ?? []);
+        setFixedSquads(data.fixedSquads ?? []);
         setMatchCourtShuttlecocks(data.matchCourtShuttlecocks ?? {});
         setCustomFees(data.customFees ?? {});
         setPaymentStatuses(data.paymentStatuses ?? {});
@@ -5124,6 +5356,14 @@ export default function BadmintonRotationApp() {
     return set;
   }, [fixedPairs]);
 
+  const squadPlayerIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const fs of fixedSquads) {
+      fs.playerIds.forEach((id) => set.add(id));
+    }
+    return set;
+  }, [fixedSquads]);
+
   const handleAddFixedPair = useCallback(() => {
     if (!pairPlayer1Id || !pairPlayer2Id) return;
     if (pairPlayer1Id === pairPlayer2Id) {
@@ -5132,6 +5372,12 @@ export default function BadmintonRotationApp() {
     }
     if (pairedPlayerIdSet.has(pairPlayer1Id) || pairedPlayerIdSet.has(pairPlayer2Id)) {
       alert("Salah satu atau kedua pemain sudah memiliki pasangan tetap. Satu pemain hanya boleh berada di 1 pasangan.");
+      return;
+    }
+    const sq1 = fixedSquads.find((fs) => fs.playerIds.includes(pairPlayer1Id));
+    const sq2 = fixedSquads.find((fs) => fs.playerIds.includes(pairPlayer2Id));
+    if (sq1?.id !== sq2?.id) {
+      alert("Pemain yang berada di dalam Squad Tetap hanya boleh dipasangkan dengan sesama anggota Squad yang sama.");
       return;
     }
     setFixedPairs((prev) => [
@@ -5144,11 +5390,118 @@ export default function BadmintonRotationApp() {
     ]);
     setPairPlayer1Id("");
     setPairPlayer2Id("");
-  }, [pairPlayer1Id, pairPlayer2Id, pairedPlayerIdSet]);
+  }, [pairPlayer1Id, pairPlayer2Id, pairedPlayerIdSet, fixedSquads]);
 
   const handleDeleteFixedPair = useCallback((pairId: string) => {
     setFixedPairs((prev) => prev.filter((fp) => fp.id !== pairId));
   }, []);
+
+  const handleAddFixedSquad = useCallback(() => {
+    if (squadPlayerIds.some((id) => !id)) return;
+    if (new Set(squadPlayerIds).size < 4) {
+      alert("Pilih 4 pemain yang berbeda untuk membuat Squad Tetap.");
+      return;
+    }
+    if (squadPlayerIds.some((id) => squadPlayerIdSet.has(id))) {
+      alert("Salah satu pemain sudah terdaftar di Squad Tetap lain. Satu pemain hanya boleh berada di 1 squad.");
+      return;
+    }
+    // Pastikan tidak membelah pasangan tetap yang sudah ada
+    const selectedSet = new Set(squadPlayerIds);
+    for (const fp of fixedPairs) {
+      const has1 = selectedSet.has(fp.player1Id);
+      const has2 = selectedSet.has(fp.player2Id);
+      if (has1 !== has2) {
+        const p1Name = playerMap.get(fp.player1Id)?.name ?? fp.player1Id;
+        const p2Name = playerMap.get(fp.player2Id)?.name ?? fp.player2Id;
+        alert(`Pasangan Tetap (${p1Name} & ${p2Name}) tidak boleh dipisah! Masukkan keduanya ke Squad yang sama.`);
+        return;
+      }
+    }
+    setFixedSquads((prev) => [
+      ...prev,
+      {
+        id: `squad_${Date.now()}`,
+        playerIds: [...squadPlayerIds] as [string, string, string, string],
+      },
+    ]);
+    setSquadPlayerIds(["", "", "", ""]);
+  }, [squadPlayerIds, squadPlayerIdSet, fixedPairs, playerMap]);
+
+  const handleDeleteFixedSquad = useCallback((squadId: string) => {
+    setFixedSquads((prev) => prev.filter((fs) => fs.id !== squadId));
+  }, []);
+
+  // Simulasi preview peringatan (seperti fitur Booking) sebelum menambah Pasangan Tetap
+  const pairPreviewAudit = useMemo(() => {
+    if (!pairPlayer1Id || !pairPlayer2Id || pairPlayer1Id === pairPlayer2Id) return null;
+    if (pairedPlayerIdSet.has(pairPlayer1Id) || pairedPlayerIdSet.has(pairPlayer2Id)) return null;
+    const sq1 = fixedSquads.find((fs) => fs.playerIds.includes(pairPlayer1Id));
+    const sq2 = fixedSquads.find((fs) => fs.playerIds.includes(pairPlayer2Id));
+    if (sq1?.id !== sq2?.id) return null;
+
+    const candidatePairs: FixedPair[] = [
+      ...fixedPairs,
+      { id: "__preview_pair__", player1Id: pairPlayer1Id, player2Id: pairPlayer2Id },
+    ];
+    const simProj = generateMatchProjections(
+      players,
+      projectedMatchCount,
+      overrides,
+      courtCount,
+      completedMatches,
+      fixedCourts,
+      candidatePairs,
+      fixedSquads
+    );
+    const upcomingWarns = analyzeProjections(simProj, players, candidatePairs).filter(
+      (w) => !completedMatches[w.matchIndex]
+    );
+    return {
+      redCount: upcomingWarns.filter((w) => w.severity === "red").length,
+      yellowCount: upcomingWarns.filter((w) => w.severity === "yellow").length,
+      warnings: upcomingWarns,
+    };
+  }, [
+    pairPlayer1Id, pairPlayer2Id, pairedPlayerIdSet, fixedSquads, fixedPairs,
+    players, projectedMatchCount, overrides, courtCount, completedMatches, fixedCourts,
+  ]);
+
+  // Simulasi preview peringatan (seperti fitur Booking) sebelum menambah Squad Tetap
+  const squadPreviewAudit = useMemo(() => {
+    if (squadPlayerIds.some((id) => !id) || new Set(squadPlayerIds).size < 4) return null;
+    if (squadPlayerIds.some((id) => squadPlayerIdSet.has(id))) return null;
+    const selectedSet = new Set(squadPlayerIds);
+    for (const fp of fixedPairs) {
+      if (selectedSet.has(fp.player1Id) !== selectedSet.has(fp.player2Id)) return null;
+    }
+
+    const candidateSquads: FixedSquad[] = [
+      ...fixedSquads,
+      { id: "__preview_squad__", playerIds: [...squadPlayerIds] as [string, string, string, string] },
+    ];
+    const simProj = generateMatchProjections(
+      players,
+      projectedMatchCount,
+      overrides,
+      courtCount,
+      completedMatches,
+      fixedCourts,
+      fixedPairs,
+      candidateSquads
+    );
+    const upcomingWarns = analyzeProjections(simProj, players, fixedPairs).filter(
+      (w) => !completedMatches[w.matchIndex]
+    );
+    return {
+      redCount: upcomingWarns.filter((w) => w.severity === "red").length,
+      yellowCount: upcomingWarns.filter((w) => w.severity === "yellow").length,
+      warnings: upcomingWarns,
+    };
+  }, [
+    squadPlayerIds, squadPlayerIdSet, fixedPairs, fixedSquads,
+    players, projectedMatchCount, overrides, courtCount, completedMatches, fixedCourts,
+  ]);
 
   const projections = useMemo(() => {
     return generateMatchProjections(
@@ -5158,9 +5511,10 @@ export default function BadmintonRotationApp() {
       courtCount,
       completedMatches,
       fixedCourts,
-      fixedPairs
+      fixedPairs,
+      fixedSquads
     );
-  }, [players, projectedMatchCount, overrides, courtCount, completedMatches, fixedCourts, fixedPairs]);
+  }, [players, projectedMatchCount, overrides, courtCount, completedMatches, fixedCourts, fixedPairs, fixedSquads]);
 
   // Analisis warning pada seluruh proyeksi
   const warnings = useMemo(() => analyzeProjections(projections, players, fixedPairs), [projections, players, fixedPairs]);
@@ -6461,6 +6815,7 @@ export default function BadmintonRotationApp() {
                                     >
                                       <span className={courtResult?.losingTeam === "teamA" ? "text-slate-400 line-through decoration-slate-400 inline-flex items-center gap-0.5" : "text-slate-800 inline-flex items-center gap-0.5 font-bold"}>
                                         {pA1?.isAdmin && <span className="mr-0.5" title="Admin / Host">👑</span>}
+                                        {squadPlayerIdSet.has(pA1?.id ?? "") && <span title="Squad Tetap" className="mr-0.5 text-xs select-none">🛡️</span>}
                                         {pairedPlayerIdSet.has(pA1?.id ?? "") && <span title="Pasangan Tetap" className="mr-0.5 text-xs select-none">🔗</span>}
                                         <span>{pA1?.name}</span>
                                         {courtResult?.losingTeam === "teamA" && courtResult?.refereePlayerId === pA1?.id && (
@@ -6475,6 +6830,7 @@ export default function BadmintonRotationApp() {
                                       <span className="text-slate-400 font-normal text-xs">&amp;</span>
                                       <span className={courtResult?.losingTeam === "teamA" ? "text-slate-400 line-through decoration-slate-400 inline-flex items-center gap-0.5" : "text-slate-800 inline-flex items-center gap-0.5 font-bold"}>
                                         {pA2?.isAdmin && <span className="mr-0.5" title="Admin / Host">👑</span>}
+                                        {squadPlayerIdSet.has(pA2?.id ?? "") && <span title="Squad Tetap" className="mr-0.5 text-xs select-none">🛡️</span>}
                                         {pairedPlayerIdSet.has(pA2?.id ?? "") && <span title="Pasangan Tetap" className="mr-0.5 text-xs select-none">🔗</span>}
                                         <span>{pA2?.name}</span>
                                         {courtResult?.losingTeam === "teamA" && courtResult?.refereePlayerId === pA2?.id && (
@@ -6518,6 +6874,7 @@ export default function BadmintonRotationApp() {
                                     >
                                       <span className={courtResult?.losingTeam === "teamB" ? "text-slate-400 line-through decoration-slate-400 inline-flex items-center gap-0.5" : "text-slate-800 inline-flex items-center gap-0.5 font-bold"}>
                                         {pB1?.isAdmin && <span className="mr-0.5" title="Admin / Host">👑</span>}
+                                        {squadPlayerIdSet.has(pB1?.id ?? "") && <span title="Squad Tetap" className="mr-0.5 text-xs select-none">🛡️</span>}
                                         {pairedPlayerIdSet.has(pB1?.id ?? "") && <span title="Pasangan Tetap" className="mr-0.5 text-xs select-none">🔗</span>}
                                         <span>{pB1?.name}</span>
                                         {courtResult?.losingTeam === "teamB" && courtResult?.refereePlayerId === pB1?.id && (
@@ -6532,6 +6889,7 @@ export default function BadmintonRotationApp() {
                                       <span className="text-slate-400 font-normal text-xs">&amp;</span>
                                       <span className={courtResult?.losingTeam === "teamB" ? "text-slate-400 line-through decoration-slate-400 inline-flex items-center gap-0.5" : "text-slate-800 inline-flex items-center gap-0.5 font-bold"}>
                                         {pB2?.isAdmin && <span className="mr-0.5" title="Admin / Host">👑</span>}
+                                        {squadPlayerIdSet.has(pB2?.id ?? "") && <span title="Squad Tetap" className="mr-0.5 text-xs select-none">🛡️</span>}
                                         {pairedPlayerIdSet.has(pB2?.id ?? "") && <span title="Pasangan Tetap" className="mr-0.5 text-xs select-none">🔗</span>}
                                         <span>{pB2?.name}</span>
                                         {courtResult?.losingTeam === "teamB" && courtResult?.refereePlayerId === pB2?.id && (
@@ -7287,16 +7645,15 @@ export default function BadmintonRotationApp() {
                   className="bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-emerald-500 cursor-pointer min-w-[150px]"
                 >
                   <option value="">Pilih Pemain 1...</option>
-                  {players
-                    .filter((p) => !p.isAdmin)
-                    .map((p) => {
-                      const isPaired = pairedPlayerIdSet.has(p.id);
-                      return (
-                        <option key={p.id} value={p.id} disabled={isPaired}>
-                          {p.name} {isPaired ? "(Sudah Berpasangan)" : `(Lvl ${p.level ?? "-"})`}
-                        </option>
-                      );
-                    })}
+                  {players.map((p) => {
+                    const isPaired = pairedPlayerIdSet.has(p.id);
+                    const lvlLabel = p.isAdmin ? "👑 Host" : `Lvl ${p.level ?? "-"}`;
+                    return (
+                      <option key={p.id} value={p.id} disabled={isPaired}>
+                        {p.isAdmin ? "👑 " : ""}{p.name} {isPaired ? "(Sudah Berpasangan)" : `(${lvlLabel})`}
+                      </option>
+                    );
+                  })}
                 </select>
 
                 <span className="text-xs font-bold text-slate-400">&amp;</span>
@@ -7307,16 +7664,15 @@ export default function BadmintonRotationApp() {
                   className="bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-emerald-500 cursor-pointer min-w-[150px]"
                 >
                   <option value="">Pilih Pemain 2...</option>
-                  {players
-                    .filter((p) => !p.isAdmin)
-                    .map((p) => {
-                      const isPaired = pairedPlayerIdSet.has(p.id);
-                      return (
-                        <option key={p.id} value={p.id} disabled={isPaired}>
-                          {p.name} {isPaired ? "(Sudah Berpasangan)" : `(Lvl ${p.level ?? "-"})`}
-                        </option>
-                      );
-                    })}
+                  {players.map((p) => {
+                    const isPaired = pairedPlayerIdSet.has(p.id);
+                    const lvlLabel = p.isAdmin ? "👑 Host" : `Lvl ${p.level ?? "-"}`;
+                    return (
+                      <option key={p.id} value={p.id} disabled={isPaired}>
+                        {p.isAdmin ? "👑 " : ""}{p.name} {isPaired ? "(Sudah Berpasangan)" : `(${lvlLabel})`}
+                      </option>
+                    );
+                  })}
                 </select>
 
                 <button
@@ -7329,6 +7685,55 @@ export default function BadmintonRotationApp() {
                   <span>Pasangkan</span>
                 </button>
               </div>
+
+              {/* Preview Peringatan Pasangan Tetap (gaya Booking) */}
+              {pairPreviewAudit && (
+                <div className="bg-white/90 border border-slate-200 rounded-xl p-2.5 space-y-1.5 text-[11px]">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-bold text-slate-600">Simulasi Dampak Jadwal:</span>
+                    {pairPreviewAudit.redCount === 0 && pairPreviewAudit.yellowCount === 0 ? (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold border border-emerald-200">
+                        ✓ 0 Peringatan (Ideal)
+                      </span>
+                    ) : (
+                      <div className="flex items-center gap-1">
+                        {pairPreviewAudit.redCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-[10px] font-bold border border-red-200">
+                            🔴 {pairPreviewAudit.redCount}
+                          </span>
+                        )}
+                        {pairPreviewAudit.yellowCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-[10px] font-bold border border-amber-200">
+                            🟡 {pairPreviewAudit.yellowCount}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {Object.keys(completedMatches).length > 0 && (
+                      <span className="text-[10px] text-slate-400">
+                        (Match selesai tetap terkunci)
+                      </span>
+                    )}
+                  </div>
+                  {pairPreviewAudit.warnings.length > 0 && (
+                    <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                      {pairPreviewAudit.warnings.map((w, idx) => (
+                        <div
+                          key={idx}
+                          className={`text-[11px] px-2 py-1 rounded-lg border flex items-start gap-1.5 ${
+                            w.severity === "red"
+                              ? "bg-red-50 border-red-200 text-red-800"
+                              : "bg-amber-50 border-amber-200 text-amber-800"
+                          }`}
+                        >
+                          <span className="shrink-0">{w.severity === "red" ? "🔴" : "🟡"}</span>
+                          <span><strong>M{w.matchIndex}:</strong> {w.message}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Daftar Pasangan Terdaftar */}
               {fixedPairs.length === 0 ? (
@@ -7358,6 +7763,165 @@ export default function BadmintonRotationApp() {
                       </div>
                     );
                   })}
+                </div>
+              )}
+            </div>
+
+            {/* Bagian Squad Tetap */}
+            <div className="bg-[#DFE7EF]/80 border border-slate-300/70 rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                    <span>🛡️</span>
+                    <span>Squad Tetap (4 Pemain)</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    4 pemain yang selalu bermain bersama di lapangan yang sama. Posisi pasangan diacak/dirotasi tiap main, kecuali jika ada Pasangan Tetap.
+                  </p>
+                </div>
+                {fixedSquads.length > 0 && (
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 font-bold border border-indigo-300">
+                    {fixedSquads.length} Squad
+                  </span>
+                )}
+              </div>
+
+              {/* Form Tambah Squad */}
+              <div className="flex flex-wrap items-center gap-2">
+                {[0, 1, 2, 3].map((slotIdx) => (
+                  <select
+                    key={slotIdx}
+                    value={squadPlayerIds[slotIdx]}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSquadPlayerIds((prev) => {
+                        const next = [...prev] as [string, string, string, string];
+                        next[slotIdx] = val;
+                        return next;
+                      });
+                    }}
+                    className="bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-500 cursor-pointer min-w-[140px]"
+                  >
+                    <option value="">Pilih Pemain {slotIdx + 1}...</option>
+                    {players.map((p) => {
+                      const inOtherSquad = squadPlayerIdSet.has(p.id);
+                      const chosenElsewhere = squadPlayerIds.some(
+                        (id, idx) => idx !== slotIdx && id === p.id
+                      );
+                      const lvlLabel = p.isAdmin ? "👑 Host" : `Lvl ${p.level ?? "-"}`;
+                      return (
+                        <option
+                          key={p.id}
+                          value={p.id}
+                          disabled={inOtherSquad || chosenElsewhere}
+                        >
+                          {p.isAdmin ? "👑 " : ""}{p.name}{" "}
+                          {inOtherSquad
+                            ? "(Sudah di Squad)"
+                            : pairedPlayerIdSet.has(p.id)
+                            ? `(🔗 ${lvlLabel})`
+                            : `(${lvlLabel})`}
+                        </option>
+                      );
+                    })}
+                  </select>
+                ))}
+
+                <button
+                  type="button"
+                  onClick={handleAddFixedSquad}
+                  disabled={
+                    squadPlayerIds.some((id) => !id) ||
+                    new Set(squadPlayerIds).size < 4
+                  }
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold transition shadow-sm cursor-pointer inline-flex items-center gap-1"
+                >
+                  <span>🛡️</span>
+                  <span>Buat Squad</span>
+                </button>
+              </div>
+
+              {/* Preview Peringatan Squad Tetap (gaya Booking) */}
+              {squadPreviewAudit && (
+                <div className="bg-white/90 border border-slate-200 rounded-xl p-2.5 space-y-1.5 text-[11px]">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-bold text-slate-600">Simulasi Dampak Jadwal:</span>
+                    {squadPreviewAudit.redCount === 0 && squadPreviewAudit.yellowCount === 0 ? (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold border border-emerald-200">
+                        ✓ 0 Peringatan (Ideal)
+                      </span>
+                    ) : (
+                      <div className="flex items-center gap-1">
+                        {squadPreviewAudit.redCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-[10px] font-bold border border-red-200">
+                            🔴 {squadPreviewAudit.redCount}
+                          </span>
+                        )}
+                        {squadPreviewAudit.yellowCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-[10px] font-bold border border-amber-200">
+                            🟡 {squadPreviewAudit.yellowCount}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {Object.keys(completedMatches).length > 0 && (
+                      <span className="text-[10px] text-slate-400">
+                        (Match selesai tetap terkunci)
+                      </span>
+                    )}
+                  </div>
+                  {squadPreviewAudit.warnings.length > 0 && (
+                    <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                      {squadPreviewAudit.warnings.map((w, idx) => (
+                        <div
+                          key={idx}
+                          className={`text-[11px] px-2 py-1 rounded-lg border flex items-start gap-1.5 ${
+                            w.severity === "red"
+                              ? "bg-red-50 border-red-200 text-red-800"
+                              : "bg-amber-50 border-amber-200 text-amber-800"
+                          }`}
+                        >
+                          <span className="shrink-0">{w.severity === "red" ? "🔴" : "🟡"}</span>
+                          <span><strong>M{w.matchIndex}:</strong> {w.message}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Daftar Squad Terdaftar */}
+              {fixedSquads.length === 0 ? (
+                <p className="text-[11px] text-slate-400 italic">
+                  Belum ada squad tetap yang didaftarkan.
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {fixedSquads.map((fs) => (
+                    <div
+                      key={fs.id}
+                      className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white border border-slate-300 shadow-sm text-xs font-semibold text-slate-800"
+                    >
+                      <span className="text-indigo-600 font-bold">🛡️</span>
+                      <span>
+                        {fs.playerIds
+                          .map((id) => {
+                            const p = playerMap.get(id);
+                            const name = p?.name ?? id;
+                            return pairedPlayerIdSet.has(id) ? `🔗${name}` : name;
+                          })
+                          .join(" • ")}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteFixedSquad(fs.id)}
+                        className="text-slate-400 hover:text-rose-600 ml-1 transition p-0.5 rounded cursor-pointer font-bold"
+                        title="Hapus Squad"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
@@ -7738,6 +8302,7 @@ export default function BadmintonRotationApp() {
         fixedCourts={fixedCourts}
         bookings={bookings}
         fixedPairs={fixedPairs}
+        fixedSquads={fixedSquads}
         onSaveBooking={handleSaveBooking}
         onDeleteBooking={handleDeleteBooking}
         onReSearchBooking={handleReSearchBooking}
