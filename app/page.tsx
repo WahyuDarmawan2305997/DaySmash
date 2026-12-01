@@ -2723,28 +2723,46 @@ export default function BadmintonRotationApp() {
     setIsRestored(true);
   }, []);
 
-  // ---- AUTOSAVE ke localStorage setiap kali data sesi berubah ----
+  const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // ---- AUTOSAVE ke localStorage dengan debounce 2 detik ----
   useEffect(() => {
     // Skip autosave pada render pertama (sebelum restore selesai)
     if (!isRestored) return;
-    saveSession({
-      players,
-      projectedMatchCount,
-      courtCount,
-      overrides,
-      completedMatches,
-      matchCourtShuttlecocks,
-      customFees,
-      paymentStatuses,
-      courtPrice,
-      shuttlecockPrice,
-      courtResults,
-      earlyDepartures,
-      fixedCourts,
-      bookings,
-      fixedPairs,
-      fixedSquads,
-    });
+
+    // Clear timeout sebelumnya jika ada perubahan baru
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+    }
+
+    saveTimeoutRef.current = setTimeout(() => {
+      saveSession({
+        players,
+        projectedMatchCount,
+        courtCount,
+        overrides,
+        completedMatches,
+        matchCourtShuttlecocks,
+        customFees,
+        paymentStatuses,
+        courtPrice,
+        shuttlecockPrice,
+        courtResults,
+        earlyDepartures,
+        fixedCourts,
+        bookings,
+        fixedPairs,
+        fixedSquads,
+      });
+      saveTimeoutRef.current = null;
+    }, 2000);
+
+    // Bersihkan timeout saat komponen unmount atau dependency berubah
+    return () => {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+      }
+    };
   }, [
     isRestored,
     players, projectedMatchCount, courtCount, overrides,
@@ -3242,11 +3260,13 @@ export default function BadmintonRotationApp() {
         delete currentEmpty[courtNum];
         delete currentSwaps[courtNum];
 
-        if (courtNum === 1) delete currentMatchOv.court1;
-        if (courtNum === 2) delete currentMatchOv.court2;
-        if (courtNum === 3) delete currentMatchOv.court3;
-        if (courtNum === 4) delete currentMatchOv.court4;
-        if (courtNum === 5) delete currentMatchOv.court5;
+        // Buat salinan currentMatchOv sebelum menghapus court1-5 (hindari mutasi state langsung)
+        const currentMatchOvCopy = { ...currentMatchOv };
+        if (courtNum === 1) delete currentMatchOvCopy.court1;
+        if (courtNum === 2) delete currentMatchOvCopy.court2;
+        if (courtNum === 3) delete currentMatchOvCopy.court3;
+        if (courtNum === 4) delete currentMatchOvCopy.court4;
+        if (courtNum === 5) delete currentMatchOvCopy.court5;
 
         const hasCourts = Object.keys(currentCourts).some((k) => currentCourts[Number(k)]);
         const hasOverridden = Object.keys(currentOverridden).some((k) => currentOverridden[Number(k)]);
@@ -3262,7 +3282,7 @@ export default function BadmintonRotationApp() {
         return {
           ...prev,
           [matchIdx]: {
-            ...currentMatchOv,
+            ...currentMatchOvCopy,
             courts: currentCourts,
             overriddenCourts: currentOverridden,
             emptyCourts: currentEmpty,
@@ -3862,30 +3882,44 @@ export default function BadmintonRotationApp() {
           if (completedMatches[m]) continue;
           if (!ov) continue;
 
-          if (ov.courts) {
-            for (const [cStr, cData] of Object.entries(ov.courts)) {
+          // Buat salinan ov untuk menghindari mutasi state langsung
+          const ovCopy = { ...ov };
+          next[m] = ovCopy;
+
+          if (ovCopy.courts) {
+            const courtsCopy = { ...ovCopy.courts };
+            ovCopy.courts = courtsCopy;
+            for (const [cStr, cData] of Object.entries(courtsCopy)) {
               const c = parseInt(cStr);
               if (cData && (cData.teamA.includes(playerId) || cData.teamB.includes(playerId))) {
-                delete ov.courts[c];
-                if (ov.courtSwaps) delete ov.courtSwaps[c];
-                if (ov.overriddenCourts) delete ov.overriddenCourts[c];
+                delete courtsCopy[c];
+                if (ovCopy.courtSwaps) {
+                  const swapsCopy = { ...ovCopy.courtSwaps };
+                  ovCopy.courtSwaps = swapsCopy;
+                  delete swapsCopy[c];
+                }
+                if (ovCopy.overriddenCourts) {
+                  const overriddenCopy = { ...ovCopy.overriddenCourts };
+                  ovCopy.overriddenCourts = overriddenCopy;
+                  delete overriddenCopy[c];
+                }
                 changed = true;
               }
             }
           }
-          if (ov.court1) {
-            if (ov.court1.teamA.includes(playerId) || ov.court1.teamB.includes(playerId)) {
-              delete ov.court1;
+          if (ovCopy.court1) {
+            if (ovCopy.court1.teamA.includes(playerId) || ovCopy.court1.teamB.includes(playerId)) {
+              delete ovCopy.court1;
               changed = true;
             }
           }
-          if (ov.court2) {
-            if (ov.court2.teamA.includes(playerId) || ov.court2.teamB.includes(playerId)) {
-              delete ov.court2;
+          if (ovCopy.court2) {
+            if (ovCopy.court2.teamA.includes(playerId) || ovCopy.court2.teamB.includes(playerId)) {
+              delete ovCopy.court2;
               changed = true;
             }
           }
-          if (Object.keys(ov.courts || {}).length === 0 && !ov.court1 && !ov.court2) {
+          if (Object.keys(ovCopy.courts || {}).length === 0 && !ovCopy.court1 && !ovCopy.court2) {
             delete next[m];
             changed = true;
           }
@@ -4030,14 +4064,16 @@ export default function BadmintonRotationApp() {
           delete currentSwaps[courtNum];
           currentEmpty[courtNum] = true;
 
-          if (courtNum === 1) delete currentMatchOv.court1;
-          if (courtNum === 2) delete currentMatchOv.court2;
-          if (courtNum === 3) delete currentMatchOv.court3;
-          if (courtNum === 4) delete currentMatchOv.court4;
-          if (courtNum === 5) delete currentMatchOv.court5;
+          // Buat salinan currentMatchOv sebelum menghapus court1-5 (hindari mutasi state langsung)
+          const currentMatchOvCopy = { ...currentMatchOv };
+          if (courtNum === 1) delete currentMatchOvCopy.court1;
+          if (courtNum === 2) delete currentMatchOvCopy.court2;
+          if (courtNum === 3) delete currentMatchOvCopy.court3;
+          if (courtNum === 4) delete currentMatchOvCopy.court4;
+          if (courtNum === 5) delete currentMatchOvCopy.court5;
 
           nextOverrides[matchIdx] = {
-            ...currentMatchOv,
+            ...currentMatchOvCopy,
             courts: currentCourts,
             overriddenCourts: currentOverridden,
             emptyCourts: currentEmpty,
@@ -4065,16 +4101,18 @@ export default function BadmintonRotationApp() {
           delete currentSwaps[courtNum];
           currentEmpty[courtNum] = true;
 
-          if (courtNum === 1) delete currentMatchOv.court1;
-          if (courtNum === 2) delete currentMatchOv.court2;
-          if (courtNum === 3) delete currentMatchOv.court3;
-          if (courtNum === 4) delete currentMatchOv.court4;
-          if (courtNum === 5) delete currentMatchOv.court5;
+          // Buat salinan currentMatchOv sebelum menghapus court1-5 (hindari mutasi state langsung)
+          const currentMatchOvCopy = { ...currentMatchOv };
+          if (courtNum === 1) delete currentMatchOvCopy.court1;
+          if (courtNum === 2) delete currentMatchOvCopy.court2;
+          if (courtNum === 3) delete currentMatchOvCopy.court3;
+          if (courtNum === 4) delete currentMatchOvCopy.court4;
+          if (courtNum === 5) delete currentMatchOvCopy.court5;
 
           return {
             ...prev,
             [matchIdx]: {
-              ...currentMatchOv,
+              ...currentMatchOvCopy,
               courts: currentCourts,
               overriddenCourts: currentOverridden,
               emptyCourts: currentEmpty,

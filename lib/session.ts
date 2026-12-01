@@ -33,15 +33,32 @@ export function clearSession(): void {
 }
 
 /**
- * Validasi dasar bahwa objek yang diimport memiliki field yang diharapkan.
+ * Validasi bahwa objek yang diimport memiliki field yang diharapkan dan bernilai valid.
+ * Mencegah file sesi rusak membuat UI error atau loop.
  */
 export function isValidSessionData(data: unknown): data is SessionData {
   if (!data || typeof data !== "object") return false;
   const d = data as Record<string, unknown>;
-  return (
-    Array.isArray(d.players) &&
-    d.players.length > 0 &&
-    typeof d.courtCount === "number" &&
-    typeof d.projectedMatchCount === "number"
-  );
+
+  // Players harus berupa array non-kosong
+  if (!Array.isArray(d.players) || d.players.length === 0) return false;
+
+  // Setiap player harus memiliki field yang valid
+  for (const p of d.players) {
+    if (typeof p !== "object" || p === null) return false;
+    const pl = p as Record<string, unknown>;
+    if (typeof pl.id !== "string" || pl.id.length === 0) return false;
+    if (typeof pl.name !== "string" || pl.name.length === 0) return false;
+    if (pl.level !== null && (typeof pl.level !== "number" || pl.level < 1 || pl.level > 5)) return false;
+    if (typeof pl.isPresent !== "boolean") return false;
+    if (typeof pl.arrivalOrder !== "number" || !Number.isInteger(pl.arrivalOrder) || pl.arrivalOrder < 0) return false;
+  }
+
+  // courtCount harus antara 1 dan 3 (sesuai scope aplikasi)
+  if (typeof d.courtCount !== "number" || !Number.isInteger(d.courtCount) || d.courtCount < 1 || d.courtCount > 3) return false;
+
+  // projectedMatchCount harus antara 1 dan 50
+  if (typeof d.projectedMatchCount !== "number" || !Number.isInteger(d.projectedMatchCount) || d.projectedMatchCount < 1 || d.projectedMatchCount > 50) return false;
+
+  return true;
 }
