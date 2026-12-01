@@ -364,14 +364,93 @@ function optimizeMultiCourtPairings(
   courtCount: number,
   currentMatchIndex: number,
   partnerHistory: Map<string, Map<string, number[]>>,
-  opponentHistory: Map<string, Map<string, number[]>>
+  opponentHistory: Map<string, Map<string, number[]>>,
+  fixedPairs: FixedPair[] = []
 ): Array<{ teamA: [Player, Player]; teamB: [Player, Player] }> {
-  const sorted = [...selectedPlayers].sort((a, b) => (b.level ?? 0) - (a.level ?? 0));
+  const fixedPairMap = new Map<string, string>();
+  for (const fp of fixedPairs) {
+    fixedPairMap.set(fp.player1Id, fp.player2Id);
+    fixedPairMap.set(fp.player2Id, fp.player1Id);
+  }
 
-  // Inisialisasi awal berjenjang: Court 0 dapat 4 teratas, Court 1 dapat 4 berikutnya, dst.
+  // Identifikasi pasangan tetap yang aktif di antara pemain yang dipilih
+  const selectedIds = new Set(selectedPlayers.map((p) => p.id));
+  const pairedIds = new Set<string>();
+  const activePairs: [Player, Player][] = [];
+
+  for (const fp of fixedPairs) {
+    if (selectedIds.has(fp.player1Id) && selectedIds.has(fp.player2Id)) {
+      const p1 = selectedPlayers.find((p) => p.id === fp.player1Id)!;
+      const p2 = selectedPlayers.find((p) => p.id === fp.player2Id)!;
+      activePairs.push([p1, p2]);
+      pairedIds.add(p1.id);
+      pairedIds.add(p2.id);
+    }
+  }
+
+  const singles = selectedPlayers.filter((p) => !pairedIds.has(p.id));
+
+  // Inisialisasi awal: pasangan tetap ditempatkan bersama di satu lapangan
+  // (satu pasangan per lapangan, tersebar), lalu diisi dengan pemain tunggal
+  // sambil menjaga keseimbangan level per lapangan.
   const courtGroups: Player[][] = [];
   for (let c = 0; c < courtCount; c++) {
-    courtGroups.push(sorted.slice(c * 4, c * 4 + 4));
+    courtGroups.push([]);
+  }
+
+  // Taruh pasangan tetap terlebih dahulu
+  // Sebar pasangan di berbagai lapangan agar tidak selalu menumpuk di court 1
+  const pairCountPerCourt = new Array(courtCount).fill(0);
+  for (const [p1, p2] of activePairs) {
+    let targetCourt = -1;
+    let minScore = Infinity;
+    for (let c = 0; c < courtCount; c++) {
+      if (courtGroups[c].length > 2) continue; // butuh minimal 2 slot kosong
+      // Penalty jika lapangan sudah memiliki pasangan tetap (dorong spread)
+      const pairPenalty = pairCountPerCourt[c] > 0 ? 3 : 0;
+      const currentLevel = courtGroups[c].reduce((s, p) => s + (p.level ?? 0), 0);
+      const projected = currentLevel + (p1.level ?? 0) + (p2.level ?? 0);
+      const diff = Math.abs(projected - 10); // target ~10 per lapangan (4 pemain)
+      // Tiebreaker: prefer lapangan dengan pemain lebih sedikit (lebih seimbang)
+      const playerCountTiebreaker = courtGroups[c].length * 0.5;
+      const score = diff + pairPenalty + playerCountTiebreaker;
+      if (score < minScore) {
+        minScore = score;
+        targetCourt = c;
+      }
+    }
+    if (targetCourt >= 0) {
+      courtGroups[targetCourt].push(p1, p2);
+      pairCountPerCourt[targetCourt]++;
+    }
+  }
+
+  // Isi sisa slot dengan pemain tunggal (level descending)
+  const remainingSingles = [...singles].sort(
+    (a, b) => (b.level ?? 0) - (a.level ?? 0)
+  );
+  for (const p of remainingSingles) {
+    let targetCourt = -1;
+    let minScore = Infinity;
+    for (let c = 0; c < courtCount; c++) {
+      if (courtGroups[c].length >= 4) continue;
+      const currentLevel = courtGroups[c].reduce(
+        (s, p2) => s + (p2.level ?? 0),
+        0
+      );
+      const projected = currentLevel + (p.level ?? 0);
+      const diff = Math.abs(projected - 10);
+      // Tiebreaker: prefer lapangan dengan pemain lebih sedikit (lebih tersebar)
+      const playerCountTiebreaker = courtGroups[c].length * 0.5;
+      const score = diff + playerCountTiebreaker;
+      if (score < minScore) {
+        minScore = score;
+        targetCourt = c;
+      }
+    }
+    if (targetCourt >= 0) {
+      courtGroups[targetCourt].push(p);
+    }
   }
 
   const bestCourts = courtGroups;
@@ -380,12 +459,14 @@ function optimizeMultiCourtPairings(
       group as [Player, Player, Player, Player],
       currentMatchIndex,
       partnerHistory,
-      opponentHistory
+      opponentHistory,
+      fixedPairMap
     )
   );
   let bestTotalPenalty = bestCourtOpt.reduce((sum, c) => sum + c.penalty, 0);
 
   // 2-opt swaps antar lapangan
+  // Jangan tukar pemain yang terlibat pasangan tetap (hindari memecah pasangan)
   let improved = true;
   let iterations = 0;
   while (improved && iterations < 8) {
@@ -399,6 +480,9 @@ function optimizeMultiCourtPairings(
             const playerA = bestCourts[cA][pAIdx];
             const playerB = bestCourts[cB][pBIdx];
 
+            // Jangan pecah pasangan tetap selama pertukaran
+            if (pairedIds.has(playerA.id) || pairedIds.has(playerB.id)) continue;
+
             // Hanya pertimbangkan tukar jika selisih level pemain <= 1
             if (Math.abs((playerA.level ?? 0) - (playerB.level ?? 0)) > 1) continue;
 
@@ -411,13 +495,15 @@ function optimizeMultiCourtPairings(
               newCourtA as [Player, Player, Player, Player],
               currentMatchIndex,
               partnerHistory,
-              opponentHistory
+              opponentHistory,
+              fixedPairMap
             );
             const optB = optimizeCourtPairing(
               newCourtB as [Player, Player, Player, Player],
               currentMatchIndex,
               partnerHistory,
-              opponentHistory
+              opponentHistory,
+              fixedPairMap
             );
 
             const oldScore = bestCourtOpt[cA].penalty + bestCourtOpt[cB].penalty;
@@ -1132,7 +1218,8 @@ export function generateMatchProjections(
               remainingCourts,
               m,
               partnerHistory,
-              opponentHistory
+              opponentHistory,
+              activePairsInMatch
             );
             for (let i = 0; i < remainingCourts; i++) {
               const opt = multiOpts[i];
@@ -1235,7 +1322,8 @@ export function generateMatchProjections(
             courtsToRun,
             m,
             partnerHistory,
-            opponentHistory
+            opponentHistory,
+            activePairsInMatch
           );
           for (let i = 0; i < courtsToRun; i++) {
             const opt = multiOpts[i];

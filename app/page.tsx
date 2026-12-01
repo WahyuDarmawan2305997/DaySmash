@@ -3921,6 +3921,43 @@ export default function BadmintonRotationApp() {
   // Handler Hapus Pertandingan Lapangan Tunggal
   const handleDeleteCourtMatch = useCallback(
     (matchIdx: number, courtNum: number, adjustSubsequent: boolean) => {
+      // Saat "Hanya hapus ini" (!adjustSubsequent): hitung fixed courts untuk
+      // semua court lain pada match yang sama agar engine tidak menimpa-nya.
+      const fixedCourtsToAdd: Record<
+        string,
+        { teamA: [string, string]; teamB: [string, string] }
+      > = {};
+
+      if (!adjustSubsequent) {
+        for (let c = 1; c <= courtCount; c++) {
+          if (c === courtNum) continue;
+
+          let courtData:
+            | { teamA: [string, string]; teamB: [string, string] }
+            | null = null;
+
+          // Ambil dari override jika ada
+          const ov = overrides[matchIdx];
+          if (ov?.courts?.[c]) {
+            courtData = ov.courts[c];
+          } else {
+            // Atau dari projection saat ini
+            const projMatch = projections.find((p) => p.matchIndex === matchIdx);
+            const cm = projMatch?.courts?.[c - 1];
+            if (cm) {
+              courtData = {
+                teamA: [cm.teamA.player1Id, cm.teamA.player2Id],
+                teamB: [cm.teamB.player1Id, cm.teamB.player2Id],
+              };
+            }
+          }
+
+          if (courtData) {
+            fixedCourtsToAdd[`${matchIdx}_c${c}`] = courtData;
+          }
+        }
+      }
+
       if (!adjustSubsequent) {
         setOverrides((prev) => {
           const nextOverrides = { ...prev };
@@ -3950,7 +3987,7 @@ export default function BadmintonRotationApp() {
             }
           }
 
-          // Kosongkan lapangan courtNum pada matchIdx
+          // Ambil data court saat ini untuk matchIdx
           const currentMatchOv = nextOverrides[matchIdx] || {
             courts: {},
             overriddenCourts: {},
@@ -3962,6 +3999,32 @@ export default function BadmintonRotationApp() {
           const currentEmpty = { ...(currentMatchOv.emptyCourts || {}) };
           const currentSwaps = { ...(currentMatchOv.courtSwaps || {}) };
 
+          // Jika override belum ada, inisialisasi dari projection (untuk court lain)
+          if (Object.keys(currentCourts).length === 0) {
+            const projMatch = projections.find((p) => p.matchIndex === matchIdx);
+            if (projMatch) {
+              projMatch.courts.forEach((cm, idx) => {
+                const c = idx + 1;
+                if (cm && c !== courtNum) {
+                  currentCourts[c] = {
+                    teamA: [cm.teamA.player1Id, cm.teamA.player2Id],
+                    teamB: [cm.teamB.player1Id, cm.teamB.player2Id],
+                  };
+                  currentOverridden[c] = true;
+                }
+              });
+            }
+          }
+
+          // Bekukan court lain pada match yang sama (kecuali yang dihapus)
+          for (let c = 1; c <= courtCount; c++) {
+            if (c === courtNum) continue;
+            if (currentCourts[c]) {
+              currentOverridden[c] = true;
+            }
+          }
+
+          // Kosongkan lapangan courtNum pada matchIdx
           delete currentCourts[courtNum];
           delete currentOverridden[courtNum];
           delete currentSwaps[courtNum];
@@ -4023,9 +4086,14 @@ export default function BadmintonRotationApp() {
 
       const courtKey = `${matchIdx}_c${courtNum}`;
       setFixedCourts((prev) => {
-        if (!prev[courtKey]) return prev;
         const next = { ...prev };
         delete next[courtKey];
+        // Tambahkan fixed courts untuk court lain pada match yang sama
+        if (!adjustSubsequent) {
+          for (const [key, val] of Object.entries(fixedCourtsToAdd)) {
+            next[key] = val;
+          }
+        }
         return next;
       });
       setCompletedMatches((prev) => {
@@ -4037,7 +4105,7 @@ export default function BadmintonRotationApp() {
 
       setCourtToDelete(null);
     },
-    [projections, projectedMatchCount]
+    [projections, projectedMatchCount, overrides, courtCount]
   );
 
   const totalKas = useMemo(() => {
@@ -4229,7 +4297,7 @@ export default function BadmintonRotationApp() {
               </button>
             </div>
 
-            {/* Setting Jumlah Lapangan (1 s/d 5 Lapangan) */}
+            {/* Setting Jumlah Lapangan (1 s/d 3 Lapangan) */}
             <div className="flex items-center bg-[#4C586B] border border-slate-500/50 rounded-xl px-2 py-1 gap-1 shadow-sm">
               <span className="text-xs text-slate-200 font-medium mr-1">Lap:</span>
               <button
@@ -4246,8 +4314,8 @@ export default function BadmintonRotationApp() {
               </span>
               <button
                 type="button"
-                onClick={() => setCourtCount((prev) => Math.min(5, prev + 1))}
-                disabled={courtCount >= 5}
+                onClick={() => setCourtCount((prev) => Math.min(3, prev + 1))}
+                disabled={courtCount >= 3}
                 className="w-5 h-5 rounded bg-[#333E4D] hover:bg-[#2A3442] disabled:opacity-30 border border-slate-600 text-white font-bold flex items-center justify-center text-xs transition cursor-pointer"
                 title="Tambah lapangan"
               >
