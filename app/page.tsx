@@ -32,6 +32,7 @@ import { generateMatchProjections } from "@/lib/rotation";
 import { analyzeProjections } from "@/lib/warnings";
 import { findBestBookingSlots } from "@/lib/booking";
 import { getCourtMatch } from "@/lib/courts";
+import { AIAssistant } from "@/components/AIAssistant";
 
 // Re-export API publik agar import lama (mis. skrip test) tetap berjalan.
 export type {
@@ -2636,6 +2637,9 @@ export default function BadmintonRotationApp() {
   // State Tab Navigasi Menu: "pertandingan" | "spreadsheet" | "pemain"
   const [activeTab, setActiveTab] = useState<"pertandingan" | "spreadsheet" | "pemain">("pertandingan");
 
+  // State Asisten AI (sidebar kanan)
+  const [isAIAssistantOpen, setIsAIAssistantOpen] = useState<boolean>(false);
+
   // Ref untuk hidden file input (Import)
   const importInputRef = useRef<HTMLInputElement>(null);
 
@@ -2887,6 +2891,14 @@ export default function BadmintonRotationApp() {
       setSelectedMatchIdx(null);
       clearSession();
     }
+  }, []);
+
+  // ---- HANDLER REKOMENDASI AI ----
+  // Menerima rekomendasi teks dari AI dan menutup panel.
+  // Penerapan konkret dilakukan secara manual oleh pengguna melalui UI esistente
+  // untuk menghindari parsing otomatis yang berisiko terhadap state.
+  const handleApplyAIRecommendation = useCallback(() => {
+    setIsAIAssistantOpen(false);
   }, []);
 
   // ---- EXPORT DATA ke file JSON ----
@@ -4435,6 +4447,15 @@ export default function BadmintonRotationApp() {
               title="Mulai sesi mabar baru (hapus semua data)"
             >
               <span>🔄 Sesi Baru</span>
+            </button>
+
+            {/* Asisten AI */}
+            <button
+              onClick={() => setIsAIAssistantOpen(true)}
+              className="px-2.5 py-1.5 rounded-xl text-xs font-medium bg-[#4C586B] border border-[#6583A2] text-[#DCEAF7] hover:bg-[#5A6A80] transition flex items-center gap-1"
+              title="Buka asisten AI untuk analisis dan rekomendasi jadwal"
+            >
+              <span>🤖 AI Asisten</span>
             </button>
           </div>
         </div>
@@ -6474,6 +6495,23 @@ export default function BadmintonRotationApp() {
           </div>
         </div>
       )}
+
+      {/* Asisten AI Sidebar */}
+      <AIAssistant
+        isOpen={isAIAssistantOpen}
+        onClose={() => setIsAIAssistantOpen(false)}
+        context={{
+          players,
+          courtCount,
+          projectedMatchCount,
+          overrides,
+          warnings,
+          fixedPairs,
+          fixedSquads,
+        }}
+        onApplyRecommendation={handleApplyAIRecommendation}
+      />
+
     </div>
   );
 }
