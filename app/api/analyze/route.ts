@@ -2,8 +2,8 @@ import { NextResponse } from "next/server";
 
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
 
-// Model dapat di-override via env AI_MODEL. Default nvidia/nemotron-3-5-super-vl:free (gratis di OpenRouter)
-const MODEL = process.env.AI_MODEL || "nvidia/nemotron-3-5-super-vl:free";
+// Model dapat di-override via env AI_MODEL. Default nvidia/nemotron-3-5-super-vl (gratis di OpenRouter)
+const MODEL = process.env.AI_MODEL || "nvidia/nemotron-3-5-super-vl";
 
 export const runtime = "nodejs";
 
