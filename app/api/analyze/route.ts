@@ -2,8 +2,8 @@ import { NextResponse } from "next/server";
 
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
 
-// Model dapat di-override via env AI_MODEL. Default google/gemma-4-31b (gratis di OpenRouter)
-const MODEL = process.env.AI_MODEL || "google/gemma-4-31b";
+// Model dapat di-override via env AI_MODEL. Default google/gemma-4-26b-a4b-it:free (gratis di OpenRouter)
+const MODEL = process.env.AI_MODEL || "google/gemma-4-26b-a4b-it:free";
 
 export const runtime = "nodejs";
 
