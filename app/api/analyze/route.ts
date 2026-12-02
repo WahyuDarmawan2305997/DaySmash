@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 
-const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
+const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
 
-// Model dapat di-override via env AI_MODEL. Default gemma2-9b-it (tersedia di gratis tier Groq)
-const MODEL = process.env.AI_MODEL || "gemma2-9b-it";
+// Model dapat di-override via env AI_MODEL. Default nvidia/nemotron-3-5-super-vl:free (gratis di OpenRouter)
+const MODEL = process.env.AI_MODEL || "nvidia/nemotron-3-5-super-vl:free";
 
 export const runtime = "nodejs";
 
@@ -62,11 +62,11 @@ interface RequestBody {
 
 export async function POST(req: Request) {
   try {
-    const apiKey = process.env.GROQ_API_KEY;
+    const apiKey = process.env.OPENROUTER_API_KEY;
 
     if (!apiKey) {
       return NextResponse.json(
-        { error: "GROQ_API_KEY tidak dikonfigurasi di server" },
+        { error: "OPENROUTER_API_KEY tidak dikonfigurasi di server" },
         { status: 500 }
       );
     }
@@ -114,7 +114,7 @@ Tugas Anda:
 Jawab dalam bahasa Indonesia, singkat, jelas, dan berorientasi pada aksi. Jangan mengabaikan keterbatasan data (misal jika tidak cukup pemain untuk dianalisis, katakan jelas).
 `.trim();
 
-    const groqResponse = await fetch(GROQ_API_URL, {
+    const openRouterResponse = await fetch(OPENROUTER_API_URL, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -131,15 +131,15 @@ Jawab dalam bahasa Indonesia, singkat, jelas, dan berorientasi pada aksi. Jangan
       }),
     });
 
-    if (!groqResponse.ok) {
-      const errorText = await groqResponse.text();
+    if (!openRouterResponse.ok) {
+      const errorText = await openRouterResponse.text();
       return NextResponse.json(
-        { error: `Groq API error: ${errorText}` },
-        { status: groqResponse.status }
+        { error: `OpenRouter API error: ${errorText}` },
+        { status: openRouterResponse.status }
       );
     }
 
-    const data = await groqResponse.json();
+    const data = await openRouterResponse.json();
     const aiMessage = data.choices?.[0]?.message?.content ?? "Maaf, AI tidak memberikan jawaban.";
 
     return NextResponse.json({ reply: aiMessage });
