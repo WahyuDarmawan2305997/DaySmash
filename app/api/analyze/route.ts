@@ -5,6 +5,9 @@ const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
 // Model dapat di-override via env AI_MODEL. Default nvidia/nemotron-3.5-super-vl:free (gratis di OpenRouter)
 const MODEL = process.env.AI_MODEL || "nvidia/nemotron-3.5-super-vl:free";
 
+// Model cadangan jika model utama rate-limited atau gagal
+const FALLBACK_MODEL = "google/gemma-4-26b-a4b-it:free";
+
 export const runtime = "nodejs";
 
 interface PlayerCtx {
@@ -60,28 +63,8 @@ interface RequestBody {
   context: AnalyzeContext;
 }
 
-export async function POST(req: Request) {
-  try {
-    const apiKey = process.env.OPENROUTER_API_KEY;
-
-    if (!apiKey) {
-      return NextResponse.json(
-        { error: "OPENROUTER_API_KEY tidak dikonfigurasi di server" },
-        { status: 500 }
-      );
-    }
-
-    const body: RequestBody = await req.json();
-    const { message, context } = body;
-
-    if (!message || typeof message !== "string") {
-      return NextResponse.json(
-        { error: "Pesan harus berupa string" },
-        { status: 400 }
-      );
-    }
-
-    const systemPrompt = `
+function buildSystemPrompt(context: AnalyzeContext): string {
+  return `
 Anda adalah asisten AI untuk aplikasi DaySmash — pengatur rotasi bulu tangkis ganda.
 
 Konteks aplikasi saat ini:
@@ -113,36 +96,96 @@ Tugas Anda:
 
 Jawab dalam bahasa Indonesia, singkat, jelas, dan berorientasi pada aksi. Jangan mengabaikan keterbatasan data (misal jika tidak cukup pemain untuk dianalisis, katakan jelas).
 `.trim();
+}
 
-    const openRouterResponse = await fetch(OPENROUTER_API_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: MODEL,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: message },
-        ],
-        temperature: 0.5,
-        max_tokens: 1000,
-      }),
-    });
+async function callOpenRouter(model: string, systemPrompt: string, message: string, apiKey: string): Promise<string> {
+  const res = await fetch(OPENROUTER_API_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: model,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: message },
+      ],
+      temperature: 0.5,
+      max_tokens: 1000,
+    }),
+  });
 
-    if (!openRouterResponse.ok) {
-      const errorText = await openRouterResponse.text();
+  if (!res.ok) {
+    const errorText = await res.text();
+    throw new Error(`OpenRouter API error (${res.status}): ${errorText}`);
+  }
+
+  const data = await res.json();
+
+  // Tangani refusal (model menolak menjawab tanpa error HTTP)
+  if (data.choices?.[0]?.message?.refusal) {
+    throw new Error(`Model menolak menjawab: ${data.choices[0].message.refusal}`);
+  }
+
+  const content = data.choices?.[0]?.message?.content;
+  if (!content || content.trim().length === 0) {
+    throw new Error("Model mengembalikan respons kosong");
+  }
+
+  return content;
+}
+
+export async function POST(req: Request) {
+  try {
+    const apiKey = process.env.OPENROUTER_API_KEY;
+
+    if (!apiKey) {
       return NextResponse.json(
-        { error: `OpenRouter API error: ${errorText}` },
-        { status: openRouterResponse.status }
+        { error: "OPENROUTER_API_KEY tidak dikonfigurasi di server" },
+        { status: 500 }
       );
     }
 
-    const data = await openRouterResponse.json();
-    const aiMessage = data.choices?.[0]?.message?.content ?? "Maaf, AI tidak memberikan jawaban.";
+    const body: RequestBody = await req.json();
+    const { message, context } = body;
 
-    return NextResponse.json({ reply: aiMessage });
+    if (!message || typeof message !== "string") {
+      return NextResponse.json(
+        { error: "Pesan harus berupa string" },
+        { status: 400 }
+      );
+    }
+
+    const systemPrompt = buildSystemPrompt(context);
+
+    let lastError: Error | null = null;
+
+    // Coba model utama, lalu fallback jika gagal
+    for (const model of [MODEL, FALLBACK_MODEL]) {
+      try {
+        const aiMessage = await callOpenRouter(model, systemPrompt, message, apiKey);
+        return NextResponse.json({ reply: aiMessage, model });
+      } catch (err: unknown) {
+        lastError = err as Error;
+        // Jika rate-limited, coba model fallback
+        if ((err as Error).message?.includes("429") || (err as Error).message?.includes("rate-limited")) {
+          continue;
+        }
+        // Jika model tidak valid, coba fallback
+        if ((err as Error).message?.includes("not a valid model ID")) {
+          continue;
+        }
+        // Error lain, langsung lempar
+        throw err;
+      }
+    }
+
+    // Semua model gagal
+    return NextResponse.json(
+      { error: lastError?.message ?? "Maaf, AI tidak dapat memberikan jawaban saat ini. Coba lagi beberapa saat." },
+      { status: 503 }
+    );
   } catch (err: unknown) {
     const errMessage = err instanceof Error ? err.message : "Terjadi kesalahan saat menghubungi AI";
     return NextResponse.json(
